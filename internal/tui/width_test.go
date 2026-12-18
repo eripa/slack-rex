@@ -986,3 +986,45 @@ func TestTelescopeSplitSearchModal(t *testing.T) {
 		t.Fatalf("expected second Tab to switch to semantic mode, got %q", m.activeSearchMode())
 	}
 }
+
+func TestAICopilotModalAndInsertToComposer(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.client = nil
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	ch := store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#engineering", Kind: "channel"}
+	m.channels = []store.Channel{ch}
+	m.channelByID = map[string]store.Channel{"C1": ch}
+	m.activeChan = &ch
+	m.messages = []store.Message{{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", AuthorName: "Alice", Text: "Ready to ship?"}}
+
+	// Open AI Copilot modal via Ctrl+A.
+	m.Update(tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl})
+	if m.modal != modalAI {
+		t.Fatalf("expected modalAI on Ctrl+A, got %v", m.modal)
+	}
+	menuPlain := ansi.Strip(m.View().Content)
+	if !strings.Contains(menuPlain, "AI Copilot") || !strings.Contains(menuPlain, "Summarize #engineering") || !strings.Contains(menuPlain, "Draft reply") || !strings.Contains(menuPlain, "Catch me up") {
+		t.Fatalf("expected AI Copilot menu options:\n%s", menuPlain)
+	}
+
+	// Simulate receiving an AI draft reply and inserting it into the composer with Enter.
+	m.aiSeq = 1
+	m.aiLoading = true
+	m.aiAction = "draft"
+	m.Update(aiResultMsg{seq: 1, action: "draft", provider: "claude-cli · default", text: "Yep, shipping right after standup!"})
+	if m.aiLoading || m.aiResult != "Yep, shipping right after standup!" {
+		t.Fatalf("unexpected AI result state: loading=%v result=%q", m.aiLoading, m.aiResult)
+	}
+	resPlain := ansi.Strip(m.View().Content)
+	if !strings.Contains(resPlain, "Insert into Composer") || !strings.Contains(resPlain, "shipping right after standup") {
+		t.Fatalf("expected AI draft preview modal:\n%s", resPlain)
+	}
+
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.modal != modalNone || m.focus != focusComposer {
+		t.Fatalf("expected Enter on AI result to close modal and focus composer, modal=%v focus=%v", m.modal, m.focus)
+	}
+	if got := m.composer.Value(); got != "Yep, shipping right after standup!" {
+		t.Fatalf("expected composer pre-filled with AI draft, got %q", got)
+	}
+}

@@ -55,6 +55,7 @@ const (
 	modalConfirmQuit
 	modalImagePreview
 	modalSettings
+	modalAI
 )
 
 // sidebarRow is either a non-selectable section header or a selectable channel/thread entry.
@@ -334,6 +335,14 @@ type Model struct {
 	searchIndexedCount     int
 	searchTotalCount       int
 	searchSemanticNote     string
+	aiIdx                  int
+	aiLoading              bool
+	aiAction               string
+	aiResult               string
+	aiProviderLabel        string
+	aiScroll               int
+	aiSeq                  uint64
+	aiInputFocused         bool
 	navBack                []navLocation
 	navForward             []navLocation
 	pendingJump            *searchJump // search hit to select once its channel/thread loads
@@ -1297,6 +1306,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case aiResultMsg:
+		if msg.seq != 0 && msg.seq != m.aiSeq {
+			return m, nil
+		}
+		m.aiLoading = false
+		if msg.provider != "" {
+			m.aiProviderLabel = msg.provider
+		}
+		if msg.err != nil {
+			return m, m.setError(msg.err.Error())
+		}
+		m.aiResult = msg.text
+		m.aiScroll = 0
+		return m, nil
+
 	case actionResultMsg:
 		if msg.err != nil {
 			return m, m.setError(msg.err.Error())
@@ -1490,6 +1514,14 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	if mouse.Button == tea.MouseWheelDown {
 		delta = 1
 	} else if mouse.Button != tea.MouseWheelUp {
+		return m, nil
+	}
+	if m.modal == modalAI && m.aiResult != "" {
+		next := m.aiScroll + delta*2
+		if next < 0 {
+			next = 0
+		}
+		m.aiScroll = next
 		return m, nil
 	}
 	if m.modal == modalSearch {
@@ -1761,6 +1793,13 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 		for _, r := range m.modalItemHits {
 			if r.contains(x, y) {
 				return m.handleSettingsClick(r.idx)
+			}
+		}
+
+	case modalAI:
+		for _, r := range m.modalItemHits {
+			if r.contains(x, y) {
+				return m.handleAIClick(r.idx)
 			}
 		}
 
@@ -2059,6 +2098,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "?":
 		m.modal = modalHelp
+		return m, nil
+	case "ctrl+a":
+		m.openAIModal()
 		return m, nil
 	case ",", "S":
 		m.modal = modalSettings
@@ -2586,8 +2628,20 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.settingsMutedView = false
 			return m, nil
 		}
+		if m.modal == modalAI && m.aiInputFocused {
+			m.aiInputFocused = false
+			m.modalInput.Blur()
+			return m, nil
+		}
+		if m.modal == modalAI && m.aiResult != "" && !m.aiLoading {
+			m.aiResult = ""
+			m.aiScroll = 0
+			return m, nil
+		}
 		m.modal = modalNone
 		m.settingsMutedView = false
+		m.aiLoading = false
+		m.aiInputFocused = false
 		m.modalInput.Blur()
 		return m, nil
 	}
@@ -2601,6 +2655,9 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case modalSettings:
 		return m.handleSettingsKey(key)
+
+	case modalAI:
+		return m.handleAIKey(msg)
 
 	case modalImagePreview:
 		if key == "o" && m.previewPath != "" {
@@ -3860,7 +3917,8 @@ func (m *Model) renderModal() string {
 			"  i / a          Focus message composer (Enter sends, Alt+Enter newline)",
 			"  Tab            Autocomplete @user, #channel, :emoji: (or cycle panes)",
 			"  Ctrl+E         Compose message in $EDITOR",
-			"  /              Search (Ctrl+R toggles remote Slack search)",
+			"  /              Telescope Search (Hybrid/Local/Semantic/Slack Remote, Tab switches mode)",
+			"  Ctrl+A         AI Copilot (summarize thread/channel, draft reply, unread catch-up)",
 			"  t / Enter      Open thread for selected message",
 			"  +              Visual emoji picker (react to selected message)",
 			"  Alt+E / Ctrl+O Visual emoji picker while composing (inserts emoji)",
@@ -3884,6 +3942,9 @@ func (m *Model) renderModal() string {
 
 	case modalSettings:
 		content, relHits = m.renderSettingsModal()
+
+	case modalAI:
+		content, relHits = m.renderAIModal()
 
 	case modalConfirmDelete:
 		content = "Delete selected Slack message?\n\nPress y / Enter to confirm, Esc to cancel."

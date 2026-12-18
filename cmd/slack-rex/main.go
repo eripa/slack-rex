@@ -18,6 +18,7 @@ import (
 	"github.com/kvkenyon/slack-rex/internal/auth"
 	"github.com/kvkenyon/slack-rex/internal/config"
 	"github.com/kvkenyon/slack-rex/internal/daemon"
+	"github.com/kvkenyon/slack-rex/internal/mcp"
 	"github.com/kvkenyon/slack-rex/internal/rex"
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/service"
@@ -90,6 +91,8 @@ func main() {
 		runCloud(paths, args)
 	case "update":
 		runUpdate(paths, args)
+	case "mcp":
+		runMCP(paths, args)
 	case "version", "-v", "--version":
 		fmt.Println(version.Summary())
 	case "help", "-h", "--help":
@@ -132,6 +135,9 @@ Messaging & Triage (supports --json):
   draft         Stage a draft reply for human review (does not send)
   drafts        List staged drafts
   digest        Export unread conversations & recent messages for agent summarization
+
+AI & MCP Integration:
+  mcp           Run a stdio Model Context Protocol (MCP) server for AI agents (safe draft-by-default)
 
 Rex Integration:
   watch         Headless OSC 7501 status bridge for a Rex pane
@@ -1229,4 +1235,65 @@ func runCloud(paths config.Paths, args []string) {
 		fmt.Fprintf(os.Stderr, "unknown cloud command %q (expected setup, push, pull, status)\n", sub)
 		os.Exit(2)
 	}
+}
+
+func runMCP(paths config.Paths, args []string) {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	allowSend := fs.Bool("allow-send", false, "Expose slack_send tool (disabled by default so agents stage drafts)")
+	_ = fs.Parse(args)
+
+	// Ensure the local daemon is running (silently, never writing to stdout which carries MCP JSON-RPC).
+	if err := ensureDaemonQuiet(paths); err != nil {
+		fmt.Fprintf(os.Stderr, "slack-rex mcp: warning starting daemon: %v\n", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cl := rpc.NewClient(paths.SocketPath)
+	srv := mcp.NewServer(cl, mcp.Options{AllowSend: *allowSend})
+	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(os.Stderr, "slack-rex mcp: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func ensureDaemonQuiet(paths config.Paths) error {
+	cl := rpc.NewClient(paths.SocketPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	var st rpc.StatusResult
+	if err := cl.Call(ctx, "status", nil, &st); err == nil {
+		return nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err := paths.EnsureDirs(); err != nil {
+		return err
+	}
+	logFile, err := os.OpenFile(paths.LogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(exe, "daemon")
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.Stdin = nil
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		return err
+	}
+	_ = logFile.Close()
+	for i := 0; i < 20; i++ {
+		time.Sleep(150 * time.Millisecond)
+		c2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		err := cl.Call(c2, "status", nil, &st)
+		cancel2()
+		if err == nil {
+			return nil
+		}
+	}
+	return nil
 }
