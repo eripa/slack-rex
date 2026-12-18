@@ -135,6 +135,8 @@ Open TUI sessions automatically reconnect when the daemon restarts (press `U` in
 | `e` / `d` | Edit or delete selected message |
 | `/` | Telescope **Search** (Hybrid FTS5 + Semantic vectors + Slack Remote; `in:#chan`, `from:@user`, `is:thread`, `has:file`) |
 | `A` / `Ctrl+A` | **Agent Handoff** — open interactive Claude / Codex / Agy / OpenCode in a split pane with full thread context + live draft-back |
+| `T` | **Priority Triage Queue** — Superhuman/Linear ranked review (`P0`–`P3`): `e`/`Space` done, `r` reply, `1`/`2`/`3` ack, `E` sweep bots |
+| `Z` | **Zen / Focus Mode** — pause desktop notifications & Rex pills with a timer (`30m`/`1h`/`2h`/`tomorrow`/`indefinite`) + end-of-session Triage |
 | `p` / `f` | Pop out active channel/thread to a **Tab** (`p`) or **Floating Pane** (`f`) in Rex, tmux, Zellij, Kitty, or WezTerm |
 | `,` / `S` | Open interactive **Settings** screen (notifications, copy-on-select, auto-update, cloud sync, daemon) |
 | `[` / `w` / `r` / `U` | Toggle sidebar (`[`) · Cycle workspace (`w`) · Refresh (`r`) · Live update (`U`) |

@@ -314,6 +314,50 @@ func (t *StatusTracker) Sync(items []store.InboxItem, workspaces []rpc.Workspace
 	}
 }
 
+// SyncZen suppresses all pulsing unread/mention/DM records in Rex and shows a single calm
+// idle Zen Mode pill so deep work is never interrupted by glowing attention badges.
+func (t *StatusTracker) SyncZen(until int64) {
+	if t == nil || t.w == nil {
+		return
+	}
+	var buf strings.Builder
+	for id := range t.active {
+		buf.WriteString(EncodeStatus(StatusReport{State: StateClear, ID: id}))
+	}
+	t.active = make(map[string]string)
+
+	msg := "Zen mode (notifications paused)"
+	if until > 0 {
+		rem := time.Until(time.Unix(until, 0)).Round(time.Minute)
+		if rem < time.Minute {
+			rem = time.Minute
+		}
+		if rem >= time.Hour {
+			h := int(rem / time.Hour)
+			m := int((rem % time.Hour) / time.Minute)
+			if m > 0 {
+				msg = fmt.Sprintf("Zen %dh%dm", h, m)
+			} else {
+				msg = fmt.Sprintf("Zen %dh", h)
+			}
+		} else {
+			msg = fmt.Sprintf("Zen %dm", int(rem/time.Minute))
+		}
+	}
+	rootSeq := EncodeStatus(StatusReport{
+		State: StateIdle,
+		App:   "slack",
+		Msg:   msg,
+	})
+	if rootSeq != t.root {
+		buf.WriteString(rootSeq)
+		t.root = rootSeq
+	}
+	if buf.Len() > 0 {
+		_, _ = io.WriteString(t.w, buf.String())
+	}
+}
+
 // ClearAll clears every OSC 7501 record on exit.
 func (t *StatusTracker) ClearAll() {
 	if t == nil || t.w == nil {

@@ -96,6 +96,10 @@ func main() {
 		runMCP(paths, args)
 	case "jump":
 		runJump(paths, args)
+	case "zen":
+		runZen(paths, args)
+	case "triage":
+		runTriage(paths, args)
 	case "version", "-v", "--version":
 		fmt.Println(version.Summary())
 	case "help", "-h", "--help":
@@ -126,6 +130,8 @@ Core:
 
 Messaging & Triage (supports --json):
   inbox         List prioritized unread mentions, DMs, drafts, and channels
+  triage        List missed messages ranked by importance (P0..P3)
+  zen           Pause notifications & Rex pills for focused deep work (e.g. slack-rex zen 1h|off)
   channels      List cached channels and DMs
   read          Read messages in a channel or thread
   send          Send a message to a channel or DM
@@ -466,6 +472,14 @@ func runStatus(paths config.Paths, args []string) {
 		ver = "dev"
 	}
 	fmt.Printf("slack-rex daemon %s (pid %d) — %d unread, %d mentions\n", ver, status.PID, status.Unread, status.Mentions)
+	if status.ZenActive {
+		if status.ZenUntil > 0 {
+			rem := time.Until(time.Unix(status.ZenUntil, 0)).Round(time.Minute)
+			fmt.Printf("  🧘 Zen mode active (%s remaining — until %s)\n", rem, time.Unix(status.ZenUntil, 0).Format("15:04"))
+		} else {
+			fmt.Printf("  🧘 Zen mode active (indefinite — run `slack-rex zen off` to resume)\n")
+		}
+	}
 	if status.LatestVersion != "" {
 		fmt.Printf("  ⬆ update available: %s (run `slack-rex update`)\n", status.LatestVersion)
 	}
@@ -852,10 +866,14 @@ func runWatch(paths config.Paths, args []string) {
 	fmt.Fprint(os.Stdout, rex.WindowTitle("Slack Watch"))
 
 	refresh := func() {
-		var items []store.InboxItem
-		_ = cl.Call(ctx, "inbox", rpc.InboxParams{TeamID: *team}, &items)
 		var st rpc.StatusResult
 		_ = cl.Call(ctx, "status", nil, &st)
+		if st.ZenActive {
+			tracker.SyncZen(st.ZenUntil)
+			return
+		}
+		var items []store.InboxItem
+		_ = cl.Call(ctx, "inbox", rpc.InboxParams{TeamID: *team}, &items)
 		tracker.Sync(items, st.Workspaces)
 	}
 
@@ -1286,6 +1304,7 @@ func runJump(paths config.Paths, args []string) {
 	channel := fs.String("channel", "", "Channel or DM ID/name to open")
 	threadTS := fs.String("thread", "", "Optional thread root timestamp")
 	msgTS := fs.String("ts", "", "Optional specific message timestamp to highlight")
+	triage := fs.Bool("triage", false, "Open Priority Triage queue in the running TUI")
 	noFocus := fs.Bool("no-focus", false, "Do not activate/focus Rex or terminal app")
 	_ = fs.Parse(args)
 
@@ -1293,8 +1312,8 @@ func runJump(paths config.Paths, args []string) {
 	if ch == "" && fs.NArg() > 0 {
 		ch = strings.TrimSpace(fs.Arg(0))
 	}
-	if ch == "" {
-		fatal(fmt.Errorf("usage: slack-rex jump --channel <id|name> [--team <id>] [--thread <ts>] [--ts <ts>]"))
+	if !*triage && ch == "" {
+		fatal(fmt.Errorf("usage: slack-rex jump --channel <id|name> [--team <id>] [--thread <ts>] [--ts <ts>] | --triage"))
 	}
 
 	cl := rpc.NewClient(paths.SocketPath)
@@ -1303,6 +1322,7 @@ func runJump(paths config.Paths, args []string) {
 		ChannelID: ch,
 		ThreadTS:  strings.TrimSpace(*threadTS),
 		MessageTS: strings.TrimSpace(*msgTS),
+		Triage:    *triage,
 	}
 
 	callNav := func() (rpc.NavigateResult, error) {
@@ -1438,4 +1458,99 @@ func findRexBinary() string {
 		}
 	}
 	return ""
+}
+
+func runZen(paths config.Paths, args []string) {
+	fs := flag.NewFlagSet("zen", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "Output JSON")
+	_ = fs.Parse(args)
+
+	cl := rpc.NewClient(paths.SocketPath)
+	arg := ""
+	if fs.NArg() > 0 {
+		arg = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	}
+
+	if arg == "" || arg == "status" {
+		var st rpc.StatusResult
+		if err := cl.Call(context.Background(), "status", nil, &st); err != nil {
+			fatal(err)
+		}
+		if *asJSON {
+			printJSON(map[string]any{"active": st.ZenActive, "until": st.ZenUntil})
+			return
+		}
+		if !st.ZenActive {
+			fmt.Println("Zen mode is off. Enable with: `slack-rex zen 30m`, `slack-rex zen 1h`, or `slack-rex zen on`")
+			return
+		}
+		if st.ZenUntil > 0 {
+			rem := time.Until(time.Unix(st.ZenUntil, 0)).Round(time.Minute)
+			fmt.Printf("🧘 Zen mode active (%s remaining — ends %s)\n", rem, time.Unix(st.ZenUntil, 0).Format("15:04"))
+		} else {
+			fmt.Println("🧘 Zen mode active (indefinite — run `slack-rex zen off` to resume)")
+		}
+		return
+	}
+
+	var params rpc.ZenSetParams
+	switch arg {
+	case "off", "end", "stop", "0":
+		params.Off = true
+	case "on", "indefinite", "forever":
+		params.Indefinite = true
+	case "tomorrow":
+		now := time.Now()
+		tom := time.Date(now.Year(), now.Month(), now.Day()+1, 9, 0, 0, 0, now.Location())
+		params.Until = tom.Unix()
+	default:
+		d, err := time.ParseDuration(arg)
+		if err != nil || d <= 0 {
+			fatal(fmt.Errorf("invalid zen duration %q (use e.g. 30m, 1h, 2h, tomorrow, on, off)", arg))
+		}
+		params.DurationS = int(d.Seconds())
+	}
+
+	var res rpc.ZenResult
+	if err := cl.Call(context.Background(), "zen_set", params, &res); err != nil {
+		fatal(err)
+	}
+	if *asJSON {
+		printJSON(res)
+		return
+	}
+	if !res.Active {
+		fmt.Printf("Zen mode ended. %d missed item(s) (%d urgent) — run `slack-rex jump --triage` or press T in slack-rex.\n", res.Missed, res.Urgent)
+		return
+	}
+	if res.Until > 0 {
+		fmt.Printf("🧘 Zen mode enabled until %s (notifications & Rex pills paused)\n", time.Unix(res.Until, 0).Format("15:04"))
+	} else {
+		fmt.Println("🧘 Zen mode enabled indefinitely (notifications & Rex pills paused)")
+	}
+}
+
+func runTriage(paths config.Paths, args []string) {
+	fs := flag.NewFlagSet("triage", flag.ExitOnError)
+	team := fs.String("team", "", "Filter by workspace team ID")
+	asJSON := fs.Bool("json", false, "Output JSON")
+	_ = fs.Parse(args)
+
+	cl := rpc.NewClient(paths.SocketPath)
+	var items []store.TriageItem
+	if err := cl.Call(context.Background(), "triage", rpc.TriageParams{TeamID: *team}, &items); err != nil {
+		fatal(err)
+	}
+	if *asJSON {
+		printJSON(items)
+		return
+	}
+	if len(items) == 0 {
+		fmt.Println("✨ All caught up — no missed Slack messages to triage.")
+		return
+	}
+	for _, it := range items {
+		reasons := strings.Join(it.Reasons, ", ")
+		fmt.Printf("[%s %-12s %3d] %-24s (%s)  %s\n", it.Tier, it.TierLabel, it.Score, it.ChannelName, reasons, it.Preview)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 )
 
 // Config holds non-secret user configuration persisted on disk.
@@ -26,6 +27,12 @@ type Config struct {
 	EmbedModel           string   `json:"embed_model,omitempty"`
 	AgentCommand         string   `json:"agent_command,omitempty"`  // "auto" | "claude" | "codex" | "agy" | "opencode" | custom binary
 	AgentWorkDir         string   `json:"agent_work_dir,omitempty"` // working dir for Agent Handoff splits (default ~/dev or $HOME)
+	ZenUntil             int64    `json:"zen_until,omitempty"`      // 0 = off, -1 = indefinite, >0 = Unix seconds when Zen ends
+}
+
+// IsZenActive reports whether Zen / Focus Mode is currently active at time now.
+func (c Config) IsZenActive(now time.Time) bool {
+	return c.ZenUntil < 0 || (c.ZenUntil > 0 && now.Unix() < c.ZenUntil)
 }
 
 // DetectICloudDir returns the default iCloud Drive sync folder for slack-rex on macOS, if iCloud Drive is present.

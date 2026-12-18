@@ -21,12 +21,13 @@ type Response struct {
 
 // Event is pushed over a `subscribe` stream whenever Slack or local state changes.
 type Event struct {
-	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction | inbox_changed | typing | connected | auth_error | draft_changed | update_available | navigate
+	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction | inbox_changed | typing | connected | auth_error | draft_changed | update_available | navigate | zen_changed
 	TeamID    string         `json:"team_id,omitempty"`
 	ChannelID string         `json:"channel_id,omitempty"`
 	ThreadTS  string         `json:"thread_ts,omitempty"`
 	TS        string         `json:"ts,omitempty"`
 	UserID    string         `json:"user_id,omitempty"`
+	Triage    bool           `json:"triage,omitempty"`
 	Message   *store.Message `json:"message,omitempty"`
 	Error     string         `json:"error,omitempty"`
 }
@@ -40,6 +41,8 @@ type StatusResult struct {
 	Workspaces    []WorkspaceStatus `json:"workspaces"`
 	Unread        int               `json:"unread_count"`
 	Mentions      int               `json:"mention_count"`
+	ZenActive     bool              `json:"zen_active,omitempty"`
+	ZenUntil      int64             `json:"zen_until,omitempty"`
 }
 
 // WorkspaceStatus reports per-workspace connection health.
@@ -204,15 +207,37 @@ type DraftDeleteParams struct {
 	ThreadTS string `json:"thread_ts,omitempty"`
 }
 
-// NavigateParams asks running slack-rex TUI clients to jump to a channel, thread, or message.
+// NavigateParams asks running slack-rex TUI clients to jump to a channel, thread, message, or Priority Triage.
 type NavigateParams struct {
 	TeamID    string `json:"team_id,omitempty"`
-	ChannelID string `json:"channel_id"`
+	ChannelID string `json:"channel_id,omitempty"`
 	ThreadTS  string `json:"thread_ts,omitempty"`
 	MessageTS string `json:"message_ts,omitempty"`
+	Triage    bool   `json:"triage,omitempty"`
 }
 
 // NavigateResult reports how many live event subscribers received the navigate event.
 type NavigateResult struct {
 	Delivered int `json:"delivered"`
+}
+
+// TriageParams filters priority triage queries.
+type TriageParams struct {
+	TeamID string `json:"team_id,omitempty"`
+}
+
+// ZenSetParams enables, extends, or disables Zen / Focus Mode on the daemon.
+type ZenSetParams struct {
+	DurationS  int   `json:"duration_s,omitempty"`
+	Until      int64 `json:"until,omitempty"`
+	Indefinite bool  `json:"indefinite,omitempty"`
+	Off        bool  `json:"off,omitempty"`
+}
+
+// ZenResult returns the updated Zen Mode state plus missed item counts.
+type ZenResult struct {
+	Active bool  `json:"active"`
+	Until  int64 `json:"until,omitempty"`
+	Missed int   `json:"missed,omitempty"`
+	Urgent int   `json:"urgent,omitempty"`
 }

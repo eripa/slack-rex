@@ -402,6 +402,45 @@ rex.action{
   end,
 }
 
+-- 6. Toggle Zen / Focus Mode from any Rex pane
+rex.action{
+  name = "slack_zen",
+  title = "Slack: Zen / Focus Mode…",
+  category = "Slack",
+  keywords = "slack zen focus snooze dnd pause mute notifications",
+  run = function(ctx, args)
+    local chosen = rex.ui.pick{
+      title = "Slack Zen / Focus Mode",
+      placeholder = "Pause notifications & Rex unread pills…",
+      items = {
+        { id = "30m", title = "30 minutes", subtitle = "Short focus sprint", icon = "clock" },
+        { id = "1h", title = "1 hour", subtitle = "Deep work block", icon = "clock" },
+        { id = "2h", title = "2 hours", subtitle = "Extended focus session", icon = "clock" },
+        { id = "tomorrow", title = "Until tomorrow 9:00 AM", subtitle = "Done with Slack for the day", icon = "clock" },
+        { id = "on", title = "Indefinite", subtitle = "Pause until you turn Zen off", icon = "clock" },
+        { id = "off", title = "End Zen & Open Priority Triage", subtitle = "Resume notifications and review missed items", icon = "star" },
+      },
+    }
+    if chosen == nil then return end
+    rex.exec({ M.bin, "zen", chosen }, { timeout = 10 })
+    if chosen == "off" then
+      rex.exec({ M.bin, "jump", "--triage" }, { timeout = 10 })
+    end
+  end,
+}
+
+-- 7. Open Priority Triage Queue directly in Slack
+rex.action{
+  name = "slack_triage",
+  title = "Slack: Priority Triage Queue",
+  category = "Slack",
+  keywords = "slack triage missed priority catchup review inbox",
+  run = function(ctx, args)
+    open_or_focus_session()
+    rex.exec({ M.bin, "jump", "--triage", "--no-focus" }, { timeout = 10 })
+  end,
+}
+
 -- Optional Slack key mode + default shortcuts (override in init.lua if desired)
 function M.setup(opts)
   opts = opts or {}
@@ -419,6 +458,8 @@ function M.setup(opts)
   rex.bind("slack/l", "slack_open")
   rex.bind("slack/t", "slack_tab")
   rex.bind("slack/i", "slack_inbox")
+  rex.bind("slack/r", "slack_triage")
+  rex.bind("slack/z", "slack_zen")
   rex.bind("slack/m", "slack_send")
   rex.bind("slack/k", "slack_toggle")
   rex.bind("slack/o", "slack_popout")

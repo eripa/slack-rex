@@ -55,6 +55,7 @@ const (
 	modalConfirmQuit
 	modalImagePreview
 	modalSettings
+	modalZen
 )
 
 // sidebarRow is either a non-selectable section header or a selectable channel/thread entry.
@@ -343,6 +344,30 @@ type Model struct {
 	emojiCatalog           []EmojiEntry
 	emojiIdx               int
 	emojiForInsert         bool // true: insert into composer; false: react to selected message
+
+	// Zen / Focus Mode state
+	zenActive bool
+	zenUntil  int64
+	zenIdx    int
+
+	// Priority Triage Queue (Superhuman / Linear style rapid review)
+	triageMode          bool
+	triageReplyFocus    bool
+	triageLoading       bool
+	triageItems         []store.TriageItem
+	triageIdx           int
+	triageScroll        int
+	triageCleared       int
+	triageReplied       int
+	triageAcked         int
+	triageSwept         int
+	triageHitY          map[int]int
+	triagePreviewKey    string
+	triagePreviewChan   *store.Channel
+	triagePreviewMsgs   []store.Message
+	triagePreviewScroll int
+	triagePreviewMax    int
+	triagePreviewCache  msgListCache
 
 	statusLine         string
 	statusSeq          uint64
@@ -938,6 +963,10 @@ func (m *Model) syncOSCStatus() {
 	if !rex.InRex() {
 		return
 	}
+	if m.zenActive {
+		m.tracker.SyncZen(m.zenUntil)
+		return
+	}
 	if m.popoutMode && m.activeChan != nil {
 		var scoped []store.InboxItem
 		for _, it := range m.inbox {
@@ -1061,6 +1090,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.daemonVersion = msg.status.Version
 		m.latestVersion = msg.status.LatestVersion
 		m.updateURL = msg.status.UpdateURL
+		m.zenActive = msg.status.ZenActive
+		m.zenUntil = msg.status.ZenUntil
 		if msg.hasCfg {
 			m.cfg = msg.cfg
 			if !m.cfgLoaded {
@@ -1333,6 +1364,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.loadBootstrapCmd()
 
+	case triageLoadedMsg:
+		return m, m.handleTriageLoaded(msg)
+
+	case triagePreviewLoadedMsg:
+		return m, m.handleTriagePreviewLoaded(msg)
+
+	case zenSetResultMsg:
+		return m, m.handleZenSetResult(msg)
+
 	case actionResultMsg:
 		if msg.err != nil {
 			restored := false
@@ -1493,29 +1533,37 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					cmds = append(cmds, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, m.threadTS, true))
 				}
 			}
-		case "inbox_changed", "auth_error", "draft_changed", "update_available", "users_changed":
+		case "inbox_changed", "auth_error", "draft_changed", "update_available", "users_changed", "zen_changed":
 			cmds = append(cmds, m.loadBootstrapCmd())
+			if m.triageMode && ev.Type == "inbox_changed" {
+				cmds = append(cmds, m.loadTriageCmd())
+			}
 		case "navigate":
-			if !m.popoutMode && ev.ChannelID != "" {
-				hit := store.Message{
-					TeamID:    ev.TeamID,
-					ChannelID: ev.ChannelID,
-					TS:        ev.TS,
-					ThreadTS:  ev.ThreadTS,
-				}
-				if hit.TS == "" {
-					hit.TS = hit.ThreadTS
-				}
-				if hit.TS != "" {
-					cmds = append(cmds, m.jumpToSearchHit(hit))
-				} else {
-					m.pushNavHistory()
-					m.modal = modalNone
-					m.modalInput.Blur()
-					m.threadOpen = false
-					m.threadTS = ""
-					m.setFocus(focusTimeline)
-					cmds = append(cmds, m.loadMessagesCmd(ev.TeamID, ev.ChannelID, true))
+			if !m.popoutMode {
+				if ev.Triage {
+					cmds = append(cmds, m.enterTriageMode())
+				} else if ev.ChannelID != "" {
+					m.exitTriageMode()
+					hit := store.Message{
+						TeamID:    ev.TeamID,
+						ChannelID: ev.ChannelID,
+						TS:        ev.TS,
+						ThreadTS:  ev.ThreadTS,
+					}
+					if hit.TS == "" {
+						hit.TS = hit.ThreadTS
+					}
+					if hit.TS != "" {
+						cmds = append(cmds, m.jumpToSearchHit(hit))
+					} else {
+						m.pushNavHistory()
+						m.modal = modalNone
+						m.modalInput.Blur()
+						m.threadOpen = false
+						m.threadTS = ""
+						m.setFocus(focusTimeline)
+						cmds = append(cmds, m.loadMessagesCmd(ev.TeamID, ev.ChannelID, true))
+					}
 				}
 			}
 		case "message", "message_changed", "message_deleted", "reaction":
@@ -1587,6 +1635,10 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		}
 		m.searchIdx = next
 		return m, nil
+	}
+	if m.modal == modalNone && m.triageMode {
+		next := m.triageIdx + delta
+		return m, m.selectTriageIndex(next)
 	}
 	if m.modal == modalReact {
 		cols := m.emojiGridCols()
@@ -1680,6 +1732,16 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	// 1. Active modal clicks
 	if m.modal != modalNone {
 		return m.handleModalClick(mouse.X, mouse.Y)
+	}
+
+	// 1b. Priority Triage queue clicks
+	if m.triageMode {
+		if idx, ok := m.triageHitY[mouse.Y]; ok {
+			m.triageReplyFocus = false
+			m.composer.Blur()
+			return m, m.selectTriageIndex(idx)
+		}
+		return m, nil
 	}
 
 	// 2. Sidebar clicks
@@ -1846,6 +1908,13 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 		for _, r := range m.modalItemHits {
 			if r.contains(x, y) {
 				return m.handleSettingsClick(r.idx)
+			}
+		}
+
+	case modalZen:
+		for _, r := range m.modalItemHits {
+			if r.contains(x, y) {
+				return m, m.activateZenOption(r.idx)
 			}
 		}
 
@@ -2028,6 +2097,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleModalKey(msg)
 	}
 
+	if m.triageMode {
+		return m.handleTriageKey(msg)
+	}
+
 	// Global shortcuts available even while composing.
 	switch key {
 	case "ctrl+l":
@@ -2147,6 +2220,11 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "A", "ctrl+a":
 		return m, m.launchAgentHandoffCmd()
+	case "T":
+		return m, m.enterTriageMode()
+	case "Z":
+		m.openZenModal()
+		return m, nil
 	case "ctrl+u":
 		m.openModal(modalUpload, "Path to file to upload…")
 		return m, nil
@@ -2723,6 +2801,25 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case modalSettings:
 		return m.handleSettingsKey(key)
 
+	case modalZen:
+		opts := m.zenOptions()
+		switch key {
+		case "j", "down", "ctrl+n":
+			if m.zenIdx+1 < len(opts) {
+				m.zenIdx++
+			}
+		case "k", "up", "ctrl+p":
+			if m.zenIdx > 0 {
+				m.zenIdx--
+			}
+		case "enter", " ":
+			return m, m.activateZenOption(m.zenIdx)
+		case "1", "2", "3", "4", "5":
+			idx := int(key[0] - '1')
+			return m, m.activateZenOption(idx)
+		}
+		return m, nil
+
 	case modalImagePreview:
 		if key == "o" && m.previewPath != "" {
 			if err := rex.Open(m.previewPath); err != nil {
@@ -2945,6 +3042,18 @@ func (m *Model) View() tea.View {
 		bodyHeight = 8
 	}
 
+	if m.triageMode {
+		mainArea := clampLines(m.renderTriageView(m.width, bodyHeight), bodyHeight)
+		footer := m.styles.statusBar.Width(m.width).MaxWidth(m.width).MaxHeight(1).Render(m.triageFooterText())
+		frame := clampLines(lipgloss.JoinVertical(lipgloss.Left, mainArea, footer), m.height)
+		m.lastScreenLines = strings.Split(frame, "\n")
+		v.SetContent(frame)
+		if len(m.frameImages) > 0 {
+			v.Images = append([]tea.Image(nil), m.frameImages...)
+		}
+		return v
+	}
+
 	sw := m.sidebarWidth()
 	contentWidth := m.width - sw
 	if contentWidth < 30 {
@@ -3030,8 +3139,11 @@ func (m *Model) footerText() string {
 		modeLabel = "unreads"
 	}
 	prefix := ""
+	if m.zenActive {
+		prefix += m.styles.badgeDraft.Render(m.zenPillLabel()) + " · "
+	}
 	if m.latestVersion != "" {
-		prefix = m.styles.badgeUnread.Render("⬆ "+m.latestVersion+" available") + " (" + k("U") + " update) · "
+		prefix += m.styles.badgeUnread.Render("⬆ "+m.latestVersion+" available") + " (" + k("U") + " update) · "
 	}
 	navHint := ""
 	if len(m.navBack) > 0 {
@@ -3040,8 +3152,8 @@ func (m *Model) footerText() string {
 	if len(m.navForward) > 0 {
 		navHint += k("B") + " fwd · "
 	}
-	return fmt.Sprintf("%s%s%s %s · %s jump · %s reply · %s agent · %s copy · %s read · %s mute · %s settings · %s help",
-		prefix, navHint, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("A"), k("y"), k("m"), k("M"), k(","), k("?"))
+	return fmt.Sprintf("%s%s%s %s · %s triage · %s zen · %s jump · %s reply · %s agent · %s settings · %s help",
+		prefix, navHint, k("u"), modeLabel, k("T"), k("Z"), k("Ctrl+K"), k("i"), k("A"), k(","), k("?"))
 }
 
 func (m *Model) currentNavLocation() (navLocation, bool) {
@@ -3983,6 +4095,8 @@ func (m *Model) renderModal() string {
 			"  Ctrl+E         Compose message in $EDITOR",
 			"  /              Telescope Search (Hybrid/Local/Semantic/Slack Remote, Tab switches mode)",
 			"  A / Ctrl+A     Agent Handoff: open interactive Claude/Codex/Agy split with full thread context + draft-back",
+			"  T              Priority Triage Queue (ranked P0–P3 missed messages: e done · r reply · 1/2/3 ack · E sweep bots)",
+			"  Z              Zen / Focus Mode (pause desktop notifications & Rex pills with timer + end-of-session Triage)",
 			"  t / Enter      Open thread for selected message",
 			"  +              Visual emoji picker (react to selected message)",
 			"  Alt+E / Ctrl+O Visual emoji picker while composing (inserts emoji)",
@@ -4006,6 +4120,9 @@ func (m *Model) renderModal() string {
 
 	case modalSettings:
 		content, relHits = m.renderSettingsModal()
+
+	case modalZen:
+		content, relHits = m.renderZenModal()
 
 	case modalConfirmDelete:
 		content = "Delete selected Slack message?\n\nPress y / Enter to confirm, Esc to cancel."

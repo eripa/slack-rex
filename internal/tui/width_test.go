@@ -1064,3 +1064,69 @@ func TestAgentHandoffAndLiveDraftBack(t *testing.T) {
 		t.Fatalf("expected non-empty composer not to be clobbered, got %q", got)
 	}
 }
+
+func TestPriorityTriageAndZenMode(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.client = nil
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. Open Priority Triage (T) and load ranked items across P0, P1, P3.
+	m.Update(tea.KeyPressMsg{Code: 'T', Text: "T"})
+	if !m.triageMode {
+		t.Fatalf("expected 'T' to enter Priority Triage mode")
+	}
+	m.Update(triageLoadedMsg{items: []store.TriageItem{
+		{TeamID: "T1", ChannelID: "C1", ChannelName: "#eng", Kind: "channel", Tier: "P0", TierLabel: "URGENT", Score: 130, Reasons: []string{"@you", "question"}, UnreadCount: 1, MentionCount: 1, Preview: "Can you check this?"},
+		{TeamID: "T1", ChannelID: "D1", ChannelName: "@Alice", Kind: "dm", Tier: "P1", TierLabel: "REPLY NEEDED", Score: 90, Reasons: []string{"1:1 DM"}, UnreadCount: 2, Preview: "Quick sync?"},
+		{TeamID: "T1", ChannelID: "C_BOT", ChannelName: "#ci-alerts", Kind: "channel", Tier: "P3", TierLabel: "BOTS / LOW", Score: 5, Reasons: []string{"bot"}, IsBot: true, UnreadCount: 4, Preview: "Build passed"},
+	}})
+
+	rendered := ansi.Strip(m.renderTriageView(140, 38))
+	for _, want := range []string{"Priority Triage", "P0 URGENT", "#eng", "P3 BOTS / LOW", "#ci-alerts"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("expected triage view to contain %q, got:\n%s", want, rendered)
+		}
+	}
+
+	// 2. Pressing 'e' clears the top item and auto-advances to the next item.
+	m.Update(tea.KeyPressMsg{Code: 'e', Text: "e"})
+	if len(m.triageItems) != 2 || m.triageCleared != 1 || m.triageItems[0].ChannelID != "D1" {
+		t.Fatalf("expected 'e' to mark done & auto-advance, items=%+v cleared=%d", m.triageItems, m.triageCleared)
+	}
+
+	// 3. Pressing 'E' sweeps all P3 / Bot items in one shot.
+	m.Update(tea.KeyPressMsg{Code: 'E', Text: "E"})
+	if len(m.triageItems) != 1 || m.triageSwept != 1 || m.triageItems[0].ChannelID != "D1" {
+		t.Fatalf("expected 'E' to sweep bot items, items=%+v swept=%d", m.triageItems, m.triageSwept)
+	}
+
+	// 4. Pressing '1' quick-acks with 👍 and clears the last item -> Inbox Zero!
+	m.Update(tea.KeyPressMsg{Code: '1', Text: "1"})
+	if len(m.triageItems) != 0 || m.triageAcked != 1 {
+		t.Fatalf("expected '1' quick-ack to clear last item, items=%d acked=%d", len(m.triageItems), m.triageAcked)
+	}
+	zeroView := ansi.Strip(m.renderTriageView(140, 38))
+	if !strings.Contains(zeroView, "All caught up!") {
+		t.Fatalf("expected Inbox Zero summary in triage view:\n%s", zeroView)
+	}
+
+	// 5. Zen Mode modal ('Z') + Zen state pill in footer.
+	m.Update(tea.KeyPressMsg{Code: 'Z', Text: "Z"})
+	if m.modal != modalZen {
+		t.Fatalf("expected 'Z' to open Zen modal, got %v", m.modal)
+	}
+	zenModal, _ := m.renderZenModal()
+	if !strings.Contains(ansi.Strip(zenModal), "Zen / Focus Mode") {
+		t.Fatalf("unexpected zen modal render: %s", zenModal)
+	}
+	m.modal = modalNone
+	m.exitTriageMode()
+	m.Update(zenSetResultMsg{res: rpc.ZenResult{Active: true, Until: time.Now().Add(45 * time.Minute).Unix()}})
+	if !m.zenActive {
+		t.Fatalf("expected zenActive=true after zenSetResultMsg")
+	}
+	m.statusLine = ""
+	if !strings.Contains(ansi.Strip(m.footerText()), "ZEN") {
+		t.Fatalf("expected ZEN pill in footer, got %q", ansi.Strip(m.footerText()))
+	}
+}

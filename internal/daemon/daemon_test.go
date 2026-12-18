@@ -186,4 +186,23 @@ func TestDaemonMessagesAutoRefreshesStaleCache(t *testing.T) {
 	if len(res.Messages) != 2 || res.Messages[1].Text != "Missed while disconnected" {
 		t.Fatalf("expected refreshed messages including missed message, got %+v", res.Messages)
 	}
+
+	// Verify Zen Mode RPC sets/clears state and Triage RPC returns ranked items.
+	rawZen, _ := json.Marshal(rpc.ZenSetParams{DurationS: 1800})
+	zenAny, err := d.handleRPC(context.Background(), "zen_set", rawZen)
+	if err != nil {
+		t.Fatalf("zen_set on: %v", err)
+	}
+	zres := zenAny.(rpc.ZenResult)
+	if !zres.Active || zres.Until <= 0 {
+		t.Fatalf("expected active timed Zen result, got %+v", zres)
+	}
+	rawZenOff, _ := json.Marshal(rpc.ZenSetParams{Off: true})
+	zenOffAny, err := d.handleRPC(context.Background(), "zen_set", rawZenOff)
+	if err != nil {
+		t.Fatalf("zen_set off: %v", err)
+	}
+	if zenOffAny.(rpc.ZenResult).Active {
+		t.Fatalf("expected Zen mode to turn off")
+	}
 }

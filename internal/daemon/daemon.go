@@ -125,6 +125,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}()
 
+	// Watch timed Zen / Focus Mode expiry so notifications resume and a single summary fires.
+	go d.runZenWatcher(runCtx)
+
 	// Periodic GitHub release check (for live update notifications & optional auto-update).
 	if os.Getenv("SLACK_REX_NO_UPDATE_CHECK") == "" && !version.IsDev() {
 		go d.runUpdateChecker(runCtx)
@@ -225,6 +228,64 @@ func (d *Daemon) runUpdateChecker(ctx context.Context) {
 			checkOnce()
 		}
 	}
+}
+
+func (d *Daemon) runZenWatcher(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			d.mu.Lock()
+			expired := d.cfg.ZenUntil > 0 && now.Unix() >= d.cfg.ZenUntil
+			var cfgCopy config.Config
+			if expired {
+				d.cfg.ZenUntil = 0
+				cfgCopy = d.cfg
+			}
+			d.mu.Unlock()
+			if !expired {
+				continue
+			}
+			if d.paths.ConfigPath != "" {
+				_ = config.Save(d.paths.ConfigPath, cfgCopy)
+			}
+			d.rpcServer.Broadcast(rpc.Event{Type: "zen_changed"})
+			d.notifyZenComplete(cfgCopy)
+		}
+	}
+}
+
+func (d *Daemon) notifyZenComplete(cfg config.Config) {
+	if d.notifier == nil || !cfg.DesktopNotifications {
+		return
+	}
+	items, _ := d.store.Triage("")
+	urgent := 0
+	for _, it := range items {
+		if it.Tier == "P0" || it.Tier == "P1" {
+			urgent++
+		}
+	}
+	subtitle := "Inbox zero — nothing missed"
+	body := "Notifications resumed."
+	if len(items) > 0 {
+		subtitle = fmt.Sprintf("%d missed · %d urgent", len(items), urgent)
+		body = "Click to open Priority Triage and blitz through what you missed."
+	}
+	var clickArgs []string
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		clickArgs = []string{exe, "jump", "--triage"}
+	}
+	go d.notifier.NotifyAlert(notify.Alert{
+		Key:       "zen-complete",
+		Title:     "slack-rex · Zen complete",
+		Subtitle:  subtitle,
+		Body:      body,
+		ClickArgs: clickArgs,
+	})
 }
 
 func (d *Daemon) startWorkspace(ctx context.Context, creds auth.WorkspaceCredentials) {
@@ -531,7 +592,7 @@ func (d *Daemon) maybeDesktopNotify(ev slack.StreamEvent, isThreadOnly, threadPa
 	d.mu.RLock()
 	cfg := d.cfg
 	d.mu.RUnlock()
-	if !cfg.DesktopNotifications {
+	if !cfg.DesktopNotifications || cfg.IsZenActive(time.Now()) {
 		return
 	}
 	ch, err := d.store.ResolveChannel(ev.TeamID, ev.ChannelID)
@@ -762,6 +823,8 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		latestVer := d.latestVersion
 		updateURL := d.updateURL
+		zenUntil := d.cfg.ZenUntil
+		zenActive := d.cfg.IsZenActive(time.Now())
 		d.mu.RUnlock()
 		inbox, _ := d.store.Inbox("", false)
 		unread, mentions := 0, 0
@@ -777,6 +840,8 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			Workspaces:    ws,
 			Unread:        unread,
 			Mentions:      mentions,
+			ZenActive:     zenActive,
+			ZenUntil:      zenUntil,
 		}, nil
 
 	case "shutdown":
@@ -796,13 +861,15 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(p.ChannelID) == "" {
-			return nil, errors.New("channel_id is required")
+		if !p.Triage && strings.TrimSpace(p.ChannelID) == "" {
+			return nil, errors.New("channel_id or triage is required")
 		}
 		teamID, chanID := p.TeamID, p.ChannelID
-		if ch, err := d.store.ResolveChannel(p.TeamID, p.ChannelID); err == nil {
-			teamID = ch.TeamID
-			chanID = ch.ID
+		if chanID != "" {
+			if ch, err := d.store.ResolveChannel(p.TeamID, p.ChannelID); err == nil {
+				teamID = ch.TeamID
+				chanID = ch.ID
+			}
 		}
 		delivered := d.rpcServer.SubscriberCount()
 		d.rpcServer.Broadcast(rpc.Event{
@@ -811,8 +878,54 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			ChannelID: chanID,
 			ThreadTS:  p.ThreadTS,
 			TS:        p.MessageTS,
+			Triage:    p.Triage,
 		})
 		return rpc.NavigateResult{Delivered: delivered}, nil
+
+	case "triage":
+		var p rpc.TriageParams
+		_ = json.Unmarshal(raw, &p)
+		return d.store.Triage(p.TeamID)
+
+	case "zen_set":
+		var p rpc.ZenSetParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		var nextUntil int64
+		switch {
+		case p.Off:
+			nextUntil = 0
+		case p.Indefinite:
+			nextUntil = -1
+		case p.Until > 0:
+			nextUntil = p.Until
+		case p.DurationS > 0:
+			nextUntil = time.Now().Add(time.Duration(p.DurationS) * time.Second).Unix()
+		default:
+			nextUntil = 0
+		}
+		d.mu.Lock()
+		d.cfg.ZenUntil = nextUntil
+		cfgCopy := d.cfg
+		d.mu.Unlock()
+		if d.paths.ConfigPath != "" {
+			_ = config.Save(d.paths.ConfigPath, cfgCopy)
+		}
+		d.rpcServer.Broadcast(rpc.Event{Type: "zen_changed"})
+		triageItems, _ := d.store.Triage("")
+		urgent := 0
+		for _, it := range triageItems {
+			if it.Tier == "P0" || it.Tier == "P1" {
+				urgent++
+			}
+		}
+		return rpc.ZenResult{
+			Active: cfgCopy.IsZenActive(time.Now()),
+			Until:  cfgCopy.ZenUntil,
+			Missed: len(triageItems),
+			Urgent: urgent,
+		}, nil
 
 	case "cloud_sync":
 		var p struct {
