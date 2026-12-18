@@ -79,8 +79,12 @@ func TestSidebarUnreadsOnlyFilter(t *testing.T) {
 
 	m.unreadsOnly = false
 	m.rebuildSidebarRows()
+	if got := m.selectableSidebarCount(); got != 3 {
+		t.Fatalf("expected 3 visible channels when unreadsOnly=false (muted collapsed by default), got %d", got)
+	}
+	m.toggleSidebarSection("MUTED")
 	if got := m.selectableSidebarCount(); got != 4 {
-		t.Fatalf("expected all 4 channels when unreadsOnly=false, got %d", got)
+		t.Fatalf("expected all 4 channels after expanding MUTED, got %d", got)
 	}
 }
 

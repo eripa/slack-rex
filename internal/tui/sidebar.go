@@ -4,11 +4,27 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/kvkenyon/slack-rex/internal/store"
 )
+
+const sidebarRecencyWindow = 30 * 24 * time.Hour
+
+// isStaleConversation reports whether a conversation has a known timestamp older than
+// sidebarRecencyWindow (or, for group DMs, no recent activity timestamp at all).
+func isStaleConversation(c store.Channel, now time.Time) bool {
+	if c.LatestTS == "" {
+		return c.Kind == "mpim"
+	}
+	t := ParseSlackTS(c.LatestTS)
+	if t.IsZero() {
+		return c.Kind == "mpim"
+	}
+	return now.Sub(t) > sidebarRecencyWindow
+}
 
 // isAppDM reports whether a DM channel is with a Slack bot, integration, or system app.
 func (m *Model) isAppDM(c store.Channel) bool {
@@ -83,7 +99,8 @@ func (m *Model) rebuildSidebarRows() {
 	filtering := query != ""
 
 	var mentions, unreadDMs, drafts, unreadChans []store.Channel
-	var starred, allChans, humanDMs, groupDMs, appDMs []store.Channel
+	var starred, allChans, humanDMs, groupDMs, appDMs, mutedChans, olderChans []store.Channel
+	now := time.Now()
 
 	for _, c := range m.channels {
 		if filtering && !matchesSidebarFilter(c, query) {
@@ -91,6 +108,8 @@ func (m *Model) rebuildSidebarRows() {
 		}
 		_, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]
 		isUnread := !c.IsMuted && (c.UnreadCount > 0 || c.MentionCount > 0)
+		isActive := m.activeChan != nil && m.activeChan.ID == c.ID
+		isSelfDM := c.Kind == "dm" && c.DMUserID != "" && c.DMUserID == m.selfUserIDForTeam(c.TeamID)
 
 		if !filtering && m.unreadsOnly {
 			if !isUnread && !hasDraft {
@@ -109,7 +128,7 @@ func (m *Model) rebuildSidebarRows() {
 			continue
 		}
 
-		// All mode (or active live filter): clean Slack-style sections.
+		// All mode (or active live filter): clean Slack-style sections with recency trimming.
 		switch {
 		case !filtering && (isUnread || hasDraft):
 			if c.MentionCount > 0 {
@@ -121,6 +140,10 @@ func (m *Model) rebuildSidebarRows() {
 			}
 		case !filtering && c.IsStarred:
 			starred = append(starred, c)
+		case !filtering && c.IsMuted && !isActive:
+			mutedChans = append(mutedChans, c)
+		case !filtering && !isActive && !isSelfDM && !m.isUserOnline(c.DMUserID) && isStaleConversation(c, now):
+			olderChans = append(olderChans, c)
 		case m.isAppDM(c):
 			appDMs = append(appDMs, c)
 		case c.Kind == "dm":
@@ -132,11 +155,8 @@ func (m *Model) rebuildSidebarRows() {
 		}
 	}
 
-	// Sort channels: unmuted alphabetically first, muted dimmed at bottom.
+	// Sort channels alphabetically (muted ones live in their own collapsed section).
 	sort.SliceStable(allChans, func(i, j int) bool {
-		if allChans[i].IsMuted != allChans[j].IsMuted {
-			return !allChans[i].IsMuted
-		}
 		return strings.ToLower(allChans[i].DisplayName) < strings.ToLower(allChans[j].DisplayName)
 	})
 	// Sort human DMs: online users first, then most recent activity, then alphabetical.
@@ -151,10 +171,33 @@ func (m *Model) rebuildSidebarRows() {
 		}
 		return strings.ToLower(humanDMs[i].DisplayName) < strings.ToLower(humanDMs[j].DisplayName)
 	})
-	// Combine human DMs followed by group DMs inside DIRECT MESSAGES (matching Slack's sidebar).
+	// Sort group DMs by most recent activity and cap default visible count to keep sidebar uncluttered.
+	sort.SliceStable(groupDMs, func(i, j int) bool {
+		if groupDMs[i].LatestTS != groupDMs[j].LatestTS {
+			return groupDMs[i].LatestTS > groupDMs[j].LatestTS
+		}
+		return strings.ToLower(groupDMs[i].DisplayName) < strings.ToLower(groupDMs[j].DisplayName)
+	})
+	if !filtering && len(groupDMs) > 8 {
+		olderChans = append(olderChans, groupDMs[8:]...)
+		groupDMs = groupDMs[:8]
+	}
+	// Combine human DMs followed by recent group DMs inside DIRECT MESSAGES.
 	allDMs := append(humanDMs, groupDMs...)
 	sort.SliceStable(appDMs, func(i, j int) bool {
+		if appDMs[i].LatestTS != appDMs[j].LatestTS {
+			return appDMs[i].LatestTS > appDMs[j].LatestTS
+		}
 		return strings.ToLower(appDMs[i].DisplayName) < strings.ToLower(appDMs[j].DisplayName)
+	})
+	sort.SliceStable(mutedChans, func(i, j int) bool {
+		return strings.ToLower(mutedChans[i].DisplayName) < strings.ToLower(mutedChans[j].DisplayName)
+	})
+	sort.SliceStable(olderChans, func(i, j int) bool {
+		if olderChans[i].LatestTS != olderChans[j].LatestTS {
+			return olderChans[i].LatestTS > olderChans[j].LatestTS
+		}
+		return strings.ToLower(olderChans[i].DisplayName) < strings.ToLower(olderChans[j].DisplayName)
 	})
 
 	var rows []sidebarRow
@@ -205,6 +248,8 @@ func (m *Model) rebuildSidebarRows() {
 		appendGroup("CHANNELS", "CHANNELS", allChans, "")
 		appendGroup("DMS", "DIRECT MESSAGES", allDMs, dmMeta)
 		appendGroup("APPS", "APPS", appDMs, "")
+		appendGroup("MUTED", "MUTED", mutedChans, "")
+		appendGroup("OLDER", "OLDER (30d+)", olderChans, "")
 	}
 
 	m.sidebarRows = rows
@@ -289,25 +334,25 @@ func (m *Model) renderSidebar(w, h int) string {
 	m.sidebarTabUnreads = clickRect{x1: 2, y1: 2, x2: 2 + uw, y2: 3}
 	m.sidebarTabAll = clickRect{x1: 3 + uw, y1: 2, x2: 3 + uw + aw, y2: 3}
 
-	// Row 2 (screen Y = 3): Neovim-style live filter input bar.
-	m.sidebarFilter.SetWidth(max(6, innerW-3))
-	var filterRow string
-	if m.sidebarFiltering {
-		filterRow = m.styles.statusKey.Render("/") + " " + ansi.Truncate(m.sidebarFilter.View(), max(4, innerW-2), "")
-	} else if q := strings.TrimSpace(m.sidebarFilter.Value()); q != "" {
-		filterRow = m.styles.statusKey.Render("/ ") + ansi.Truncate(q, max(4, innerW-6), "…") + " " + m.styles.subtle.Render("[×]")
-	} else {
-		filterRow = m.styles.subtle.Render("/ Filter conversations…")
-	}
-	filterRow = ansi.Truncate(filterRow, innerW, "")
-	m.sidebarFilterRect = clickRect{x1: 2, y1: 3, x2: 2 + innerW, y2: 4}
-
 	lines := []string{
 		ansi.Truncate(headerRow, innerW, ""),
 		ansi.Truncate(tabBar, innerW, ""),
-		filterRow,
-		m.styles.divider.Render(strings.Repeat("─", innerW)),
 	}
+	// Only display the Neovim-style live filter bar when actively filtering or a filter query is set.
+	m.sidebarFilterRect = clickRect{}
+	if m.sidebarFiltering || strings.TrimSpace(m.sidebarFilter.Value()) != "" {
+		m.sidebarFilter.SetWidth(max(6, innerW-3))
+		var filterRow string
+		if m.sidebarFiltering {
+			filterRow = m.styles.statusKey.Render("/") + " " + ansi.Truncate(m.sidebarFilter.View(), max(4, innerW-2), "")
+		} else {
+			q := strings.TrimSpace(m.sidebarFilter.Value())
+			filterRow = m.styles.statusKey.Render("/ ") + ansi.Truncate(q, max(4, innerW-6), "…") + " " + m.styles.subtle.Render("[×]")
+		}
+		lines = append(lines, ansi.Truncate(filterRow, innerW, ""))
+		m.sidebarFilterRect = clickRect{x1: 2, y1: 3, x2: 2 + innerW, y2: 4}
+	}
+	lines = append(lines, m.styles.divider.Render(strings.Repeat("─", innerW)))
 
 	if len(m.sidebarRows) == 0 {
 		if strings.TrimSpace(m.sidebarFilter.Value()) != "" {

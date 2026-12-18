@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -548,13 +549,17 @@ func TestSidebarPresenceAppsCollapsibleAndFuzzyFilter(t *testing.T) {
 	m.presenceByUser["U_ON"] = "active"
 	m.presenceByUser["U_OFF"] = "away"
 
+	recentTS := fmt.Sprintf("%d.000100", time.Now().Add(-2*time.Hour).Unix())
+	staleTS := fmt.Sprintf("%d.000100", time.Now().Add(-60*24*time.Hour).Unix())
 	m.channels = []store.Channel{
-		{TeamID: "T1", ID: "C1", DisplayName: "#engineering-internal", Kind: "channel"},
-		{TeamID: "T1", ID: "C2", DisplayName: "#office-move", Kind: "private", IsPrivate: true},
-		{TeamID: "T1", ID: "D_OFF", DisplayName: "@Ian", Kind: "dm", DMUserID: "U_OFF"},
-		{TeamID: "T1", ID: "D_ON", DisplayName: "@Tyler", Kind: "dm", DMUserID: "U_ON"},
-		{TeamID: "T1", ID: "D_BOT", DisplayName: "@Linear", Kind: "dm", DMUserID: "U_BOT"},
-		{TeamID: "T1", ID: "G1", DisplayName: "Josh, Tyler", Kind: "mpim"},
+		{TeamID: "T1", ID: "C1", DisplayName: "#engineering-internal", Kind: "channel", LatestTS: recentTS},
+		{TeamID: "T1", ID: "C2", DisplayName: "#office-move", Kind: "private", IsPrivate: true, LatestTS: recentTS},
+		{TeamID: "T1", ID: "C_OLD", DisplayName: "#ancient-project", Kind: "channel", LatestTS: staleTS},
+		{TeamID: "T1", ID: "D_OFF", DisplayName: "@Ian", Kind: "dm", DMUserID: "U_OFF", LatestTS: recentTS},
+		{TeamID: "T1", ID: "D_ON", DisplayName: "@Tyler", Kind: "dm", DMUserID: "U_ON", LatestTS: recentTS},
+		{TeamID: "T1", ID: "D_BOT", DisplayName: "@Linear", Kind: "dm", DMUserID: "U_BOT", LatestTS: recentTS},
+		{TeamID: "T1", ID: "G1", DisplayName: "Josh, Tyler", Kind: "mpim", LatestTS: recentTS},
+		{TeamID: "T1", ID: "G_OLD", DisplayName: "Old, Group", Kind: "mpim"},
 	}
 	m.activeChan = &m.channels[0]
 	m.focus = focusSidebar
@@ -562,8 +567,17 @@ func TestSidebarPresenceAppsCollapsibleAndFuzzyFilter(t *testing.T) {
 
 	v := m.View()
 	plain := ansi.Strip(v.Content)
+	if strings.Contains(plain, "Filter conversations") {
+		t.Fatalf("filter bar should stay hidden until '/' is pressed:\n%s", plain)
+	}
 	if !strings.Contains(plain, "Acme") || !strings.Contains(plain, "APPS") || !strings.Contains(plain, "DIRECT MESSAGES") {
 		t.Fatalf("expected organized workspace header, DIRECT MESSAGES, and APPS sections:\n%s", plain)
+	}
+	if strings.Contains(plain, "#ancient-project") || strings.Contains(plain, "Old, Group") {
+		t.Fatalf("stale 30d+ conversations should be tucked in collapsed OLDER section by default:\n%s", plain)
+	}
+	if !strings.Contains(plain, "▸ OLDER (30d+) (2)") {
+		t.Fatalf("expected collapsed OLDER (30d+) (2) section:\n%s", plain)
 	}
 	if !strings.Contains(plain, "● Tyler") || !strings.Contains(plain, "○ Ian") {
 		t.Fatalf("expected online (●) and away (○) presence dots:\n%s", plain)
@@ -584,19 +598,19 @@ func TestSidebarPresenceAppsCollapsibleAndFuzzyFilter(t *testing.T) {
 	}
 	m.toggleSidebarSection("CHANNELS")
 
-	// Neovim-style live sidebar filter ('/' in sidebar -> fuzzy match 'engi' -> #engineering-internal).
+	// Neovim-style live sidebar filter ('/' in sidebar -> fuzzy match finds even stale conversations!).
 	m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
 	if !m.sidebarFiltering {
 		t.Fatalf("expected '/' in sidebar to activate live sidebar filter")
 	}
-	for _, r := range "engi" {
+	for _, r := range "anc" {
 		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
 	}
 	if got := m.selectableSidebarCount(); got != 1 {
-		t.Fatalf("expected 1 filtered match for 'engi', got %d", got)
+		t.Fatalf("expected 1 filtered match for 'anc', got %d", got)
 	}
-	if sel := m.selectedSidebarChannel(); sel == nil || sel.ID != "C1" {
-		t.Fatalf("expected filtered channel C1, got %+v", sel)
+	if sel := m.selectedSidebarChannel(); sel == nil || sel.ID != "C_OLD" {
+		t.Fatalf("expected filtered stale channel C_OLD, got %+v", sel)
 	}
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	if m.sidebarFiltering || m.sidebarFilter.Value() != "" {

@@ -382,7 +382,7 @@ func NewModel(opts Options) *Model {
 		userByID:           make(map[string]store.User),
 		presenceByUser:     make(map[string]string),
 		draftsByKey:        make(map[string]store.Draft),
-		collapsedSections:  make(map[string]bool),
+		collapsedSections:  map[string]bool{"MUTED": true, "OLDER": true},
 		sidebarFilter:      sf,
 		inlineImages:       make(map[string]*inlineImageState),
 		avatars:            make(map[string]*avatarState),
