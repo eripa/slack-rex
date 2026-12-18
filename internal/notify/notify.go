@@ -2,8 +2,10 @@ package notify
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -85,8 +87,8 @@ func Send(title, subtitle, body string) error {
 }
 
 // SendAlert dispatches a single native OS desktop notification using safe argument passing.
-// On macOS it prefers `terminal-notifier` when available (enabling click-to-jump via -execute),
-// and falls back to `osascript` with AppleScript argv passing.
+// On macOS it prefers `terminal-notifier` when available (enabling click-to-jump via -execute
+// and -activate), and falls back to `osascript` with AppleScript argv passing.
 func SendAlert(alert Alert) error {
 	if os.Getenv("SLACK_REX_NO_DESKTOP_NOTIFY") != "" {
 		return nil
@@ -107,9 +109,22 @@ func SendAlert(alert Alert) error {
 	switch runtime.GOOS {
 	case "darwin":
 		if tn := findTerminalNotifier(); tn != "" {
-			args := buildTerminalNotifierArgs(alert.Key, title, subtitle, body, alert.ClickArgs)
-			if err := exec.CommandContext(ctx, tn, args...).Run(); err == nil {
+			activateID := detectMacHostBundleID()
+			args := buildTerminalNotifierArgs(alert.Key, title, subtitle, body, activateID, alert.ClickArgs)
+			err := exec.CommandContext(ctx, tn, args...).Run()
+			if err == nil {
 				return nil
+			}
+			// Exit code 3 means UNUserNotificationCenter hasn't registered/authorized the bundle
+			// via LaunchServices yet. Launching the .app once via `open -g -n` authorizes it.
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 {
+				if bundle := terminalNotifierAppBundle(tn); bundle != "" {
+					openArgs := append([]string{"-g", "-n", bundle, "--args"}, args...)
+					if oerr := exec.CommandContext(ctx, "open", openArgs...).Run(); oerr == nil {
+						return nil
+					}
+				}
 			}
 		}
 		if _, err := exec.LookPath("osascript"); err != nil {
@@ -138,34 +153,78 @@ func SendAlert(alert Alert) error {
 }
 
 func findTerminalNotifier() string {
-	if p, err := exec.LookPath("terminal-notifier"); err == nil && p != "" {
-		return p
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, "Applications", "terminal-notifier.app", "Contents", "MacOS", "terminal-notifier"),
+		"/Applications/terminal-notifier.app/Contents/MacOS/terminal-notifier",
+		"/opt/homebrew/bin/terminal-notifier",
+		"/usr/local/bin/terminal-notifier",
 	}
-	for _, c := range []string{"/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"} {
+	for _, c := range candidates {
 		if info, err := os.Stat(c); err == nil && !info.IsDir() {
 			return c
 		}
 	}
+	if p, err := exec.LookPath("terminal-notifier"); err == nil && p != "" {
+		return p
+	}
 	return ""
 }
 
-func buildTerminalNotifierArgs(key, title, subtitle, body string, clickArgs []string) []string {
-	safeFlagVal := func(s string) string {
-		if strings.HasPrefix(s, "-") {
-			return "\\" + s
+func terminalNotifierAppBundle(binPath string) string {
+	resolved := binPath
+	if r, err := filepath.EvalSymlinks(binPath); err == nil {
+		resolved = r
+	}
+	// Resolve .../terminal-notifier.app/Contents/MacOS/terminal-notifier -> .../terminal-notifier.app
+	dir := resolved
+	for i := 0; i < 4; i++ {
+		if strings.HasSuffix(dir, ".app") {
+			return dir
 		}
+		next := filepath.Dir(dir)
+		if next == dir {
+			break
+		}
+		dir = next
+	}
+	return ""
+}
+
+func detectMacHostBundleID() string {
+	if _, err := os.Stat("/Applications/Rex.app"); err == nil {
+		return "com.superlogical.rex"
+	}
+	return ""
+}
+
+func escapeTerminalNotifierValue(s string) string {
+	if s == "" {
 		return s
 	}
+	// terminal-notifier reads options through NSUserDefaults, which parses values
+	// starting with plist/flag punctuation as structured data or flags unless escaped.
+	switch s[0] {
+	case '-', '[', '(', '{', '"', '<':
+		return "\\" + s
+	}
+	return s
+}
+
+func buildTerminalNotifierArgs(key, title, subtitle, body, activateBundleID string, clickArgs []string) []string {
 	args := []string{
-		"-title", safeFlagVal(title),
-		"-message", safeFlagVal(body),
+		"-title", escapeTerminalNotifierValue(title),
+		"-message", escapeTerminalNotifierValue(body),
 		"-sound", "default",
 	}
 	if subtitle != "" {
-		args = append(args, "-subtitle", safeFlagVal(subtitle))
+		args = append(args, "-subtitle", escapeTerminalNotifierValue(subtitle))
 	}
 	if key != "" {
 		args = append(args, "-group", "slack-rex-"+key)
+	}
+	if activateBundleID != "" {
+		args = append(args, "-activate", activateBundleID)
 	}
 	if cmd := shellQuoteCommand(clickArgs); cmd != "" {
 		args = append(args, "-execute", cmd)

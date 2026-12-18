@@ -55,15 +55,19 @@ func TestBuildTerminalNotifierArgs(t *testing.T) {
 		"T1/C1",
 		"slack-rex · Alice",
 		"#eng (thread)",
-		"- leading dash message",
+		"[Linear] leading bracket message",
+		"com.superlogical.rex",
 		[]string{"/path/with space/slack-rex", "jump", "--team", "T1", "--channel", "C1", "--thread", "1700.1", "--ts", "1700.2"},
 	)
 	joined := strings.Join(args, " | ")
-	if !strings.Contains(joined, `\- leading dash message`) {
-		t.Fatalf("expected leading dash in message to be escaped, got %s", joined)
+	if !strings.Contains(joined, `\[Linear] leading bracket message`) {
+		t.Fatalf("expected leading bracket in message to be escaped, got %s", joined)
 	}
 	if !strings.Contains(joined, "-group | slack-rex-T1/C1") {
 		t.Fatalf("expected group flag, got %s", joined)
+	}
+	if !strings.Contains(joined, "-activate | com.superlogical.rex") {
+		t.Fatalf("expected activate bundle ID flag, got %s", joined)
 	}
 	if !strings.Contains(joined, `'/path/with space/slack-rex' 'jump' '--team' 'T1' '--channel' 'C1' '--thread' '1700.1' '--ts' '1700.2'`) {
 		t.Fatalf("expected safely quoted -execute command, got %s", joined)
