@@ -3,12 +3,17 @@ package tui
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/kvkenyon/slack-rex/internal/config"
+	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/service"
+	"github.com/kvkenyon/slack-rex/internal/store"
 )
 
 type settingsItem struct {
@@ -53,6 +58,48 @@ func (m *Model) saveSettingsCmd(cfg config.Config, status string) tea.Cmd {
 	}
 }
 
+// setChannelMuted optimistically updates a channel's mute state, rebuilds the sidebar,
+// and syncs the change to the daemon via RPC.
+func (m *Model) setChannelMuted(ch store.Channel, muted bool) tea.Cmd {
+	verb := "Muted"
+	if !muted {
+		verb = "Unmuted"
+	}
+	for i := range m.channels {
+		if m.channels[i].TeamID == ch.TeamID && m.channels[i].ID == ch.ID {
+			m.channels[i].IsMuted = muted
+			m.channelByID[ch.ID] = m.channels[i]
+			break
+		}
+	}
+	if m.activeChan != nil && m.activeChan.ID == ch.ID {
+		m.activeChan.IsMuted = muted
+	}
+	m.rebuildSidebarRows()
+	statusCmd := m.setStatus(verb + " " + ch.DisplayName)
+	if m.client == nil {
+		return statusCmd
+	}
+	return tea.Batch(statusCmd, func() tea.Msg {
+		err := m.client.Call(m.ctx, "mute", rpc.MuteParams{TeamID: ch.TeamID, Channel: ch.ID, Muted: muted}, nil)
+		return actionResultMsg{status: verb + " " + ch.DisplayName, err: err, reInbox: true}
+	})
+}
+
+// mutedChannelsList returns all currently muted channels sorted alphabetically.
+func (m *Model) mutedChannelsList() []store.Channel {
+	var out []store.Channel
+	for _, c := range m.channels {
+		if c.IsMuted {
+			out = append(out, c)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return strings.ToLower(out[i].DisplayName) < strings.ToLower(out[j].DisplayName)
+	})
+	return out
+}
+
 func (m *Model) settingsItems() []settingsItem {
 	onOff := func(b bool) string {
 		if b {
@@ -83,9 +130,18 @@ func (m *Model) settingsItems() []settingsItem {
 		svcLabel = m.svcInfo.Manager + " (not installed)"
 	}
 
+	mutedCount := len(m.mutedChannelsList())
+	mutedLabel := "None"
+	if mutedCount == 1 {
+		mutedLabel = "1 channel →"
+	} else if mutedCount > 1 {
+		mutedLabel = fmt.Sprintf("%d channels →", mutedCount)
+	}
+
 	items := []settingsItem{
 		{id: "copy_on_select", label: "Copy on mouse drag", value: onOff(m.cfg.CopyOnSelect), hint: "Drag text to copy via OSC 52 + clipboard"},
 		{id: "unreads_only", label: "Default sidebar view", value: sidebarMode, hint: "Applies now and on next launch"},
+		{id: "muted_channels", label: "Muted channels", value: mutedLabel, hint: "View and unmute hidden channels"},
 		{id: "notify_dms", label: "Notify on DMs", value: onOff(m.cfg.NotifyDMs), hint: "Rex OSC 7501 attention pills for DMs"},
 		{id: "notify_mentions", label: "Notify on @mentions", value: onOff(m.cfg.NotifyMentions), hint: "Rex OSC 7501 pills for mentions"},
 		{id: "notify_threads", label: "Notify on threads", value: onOff(m.cfg.NotifyThreads), hint: "Thread activity alerts"},
@@ -108,6 +164,10 @@ func (m *Model) activateSettingsItem(idx int) (tea.Model, tea.Cmd) {
 	cfg := m.cfg
 
 	switch it.id {
+	case "muted_channels":
+		m.settingsMutedView = true
+		m.settingsMutedIdx = 0
+		return m, nil
 	case "copy_on_select":
 		cfg.CopyOnSelect = !cfg.CopyOnSelect
 		m.cfg = cfg
@@ -223,7 +283,108 @@ func (m *Model) activateSettingsItem(idx int) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) handleSettingsKey(key string) (tea.Model, tea.Cmd) {
+	if m.settingsMutedView {
+		muted := m.mutedChannelsList()
+		switch key {
+		case ",", "q", "S":
+			m.modal = modalNone
+			m.settingsMutedView = false
+			return m, nil
+		case "backspace", "h", "left":
+			m.settingsMutedView = false
+			return m, nil
+		case "j", "down", "ctrl+n":
+			if m.settingsMutedIdx < len(muted)-1 {
+				m.settingsMutedIdx++
+			}
+			return m, nil
+		case "k", "up", "ctrl+p":
+			if m.settingsMutedIdx > 0 {
+				m.settingsMutedIdx--
+			}
+			return m, nil
+		case "enter", " ", "space", "u":
+			if m.settingsMutedIdx >= 0 && m.settingsMutedIdx < len(muted) {
+				ch := muted[m.settingsMutedIdx]
+				cmd := m.setChannelMuted(ch, false)
+				remaining := len(muted) - 1
+				if m.settingsMutedIdx >= remaining && remaining > 0 {
+					m.settingsMutedIdx = remaining - 1
+				}
+				return m, cmd
+			}
+			return m, nil
+		case "o":
+			if m.settingsMutedIdx >= 0 && m.settingsMutedIdx < len(muted) {
+				ch := muted[m.settingsMutedIdx]
+				if m.activeChan == nil || m.activeChan.ID != ch.ID {
+					m.pushNavHistory()
+				}
+				m.modal = modalNone
+				m.settingsMutedView = false
+				m.activeChan = &ch
+				m.timelineScroll = -1
+				m.threadOpen = false
+				m.threadTS = ""
+				m.threadScroll = -1
+				m.setFocus(focusTimeline)
+				m.resizeComposer()
+				return m, m.loadMessagesCmd(ch.TeamID, ch.ID, false)
+			}
+			return m, nil
+		}
+		return m, nil
+	}
+
+	items := m.settingsItems()
+	switch key {
+	case ",", "q", "S":
+		m.modal = modalNone
+		return m, nil
+	case "j", "down", "ctrl+n":
+		if m.settingsIdx < len(items)-1 {
+			m.settingsIdx++
+		}
+		return m, nil
+	case "k", "up", "ctrl+p":
+		if m.settingsIdx > 0 {
+			m.settingsIdx--
+		}
+		return m, nil
+	case "enter", " ", "space", "l", "right", "h", "left":
+		return m.activateSettingsItem(m.settingsIdx)
+	}
+	return m, nil
+}
+
+func (m *Model) handleSettingsClick(idx int) (tea.Model, tea.Cmd) {
+	if m.settingsMutedView {
+		if idx < 0 {
+			m.settingsMutedView = false
+			return m, nil
+		}
+		muted := m.mutedChannelsList()
+		if idx >= 0 && idx < len(muted) {
+			m.settingsMutedIdx = idx
+			ch := muted[idx]
+			cmd := m.setChannelMuted(ch, false)
+			remaining := len(muted) - 1
+			if m.settingsMutedIdx >= remaining && remaining > 0 {
+				m.settingsMutedIdx = remaining - 1
+			}
+			return m, cmd
+		}
+		return m, nil
+	}
+	m.settingsIdx = idx
+	return m.activateSettingsItem(idx)
+}
+
 func (m *Model) renderSettingsModal() (string, []clickRect) {
+	if m.settingsMutedView {
+		return m.renderMutedChannelsModal()
+	}
 	items := m.settingsItems()
 	if m.settingsIdx >= len(items) {
 		m.settingsIdx = len(items) - 1
@@ -256,5 +417,76 @@ func (m *Model) renderSettingsModal() (string, []clickRect) {
 	if m.settingsIdx >= 0 && m.settingsIdx < len(items) {
 		rows = append(rows, "", m.styles.subtle.Render(items[m.settingsIdx].hint))
 	}
+	return strings.Join(rows, "\n"), relHits
+}
+
+func (m *Model) renderMutedChannelsModal() (string, []clickRect) {
+	muted := m.mutedChannelsList()
+	if m.settingsMutedIdx >= len(muted) {
+		m.settingsMutedIdx = len(muted) - 1
+	}
+	if m.settingsMutedIdx < 0 {
+		m.settingsMutedIdx = 0
+	}
+
+	var rows []string
+	var relHits []clickRect
+	title := fmt.Sprintf("Settings › Muted Channels (%d)", len(muted))
+	rows = append(rows,
+		m.styles.header.Render(title),
+		m.styles.subtle.Render("j/k navigate · Enter/Space unmute · o open · Esc back"),
+		"",
+	)
+
+	if len(muted) == 0 {
+		rows = append(rows,
+			m.styles.subtle.Render("No muted channels."),
+			m.styles.subtle.Render("Press M on any channel to mute and hide it from the sidebar."),
+			"",
+		)
+	} else {
+		const maxVisible = 12
+		start := 0
+		if m.settingsMutedIdx >= maxVisible {
+			start = m.settingsMutedIdx - maxVisible + 1
+		}
+		end := start + maxVisible
+		if end > len(muted) {
+			end = len(muted)
+		}
+		if start > 0 {
+			rows = append(rows, m.styles.subtle.Render(fmt.Sprintf("  ↑ %d more above", start)))
+		}
+		for i := start; i < end; i++ {
+			ch := muted[i]
+			lineY := len(rows)
+			label := ch.DisplayName
+			if ch.Kind == "private" && strings.HasPrefix(label, "#") {
+				label = "🔒 " + strings.TrimPrefix(label, "#")
+			}
+			label = ansi.Truncate(label, 42, "…")
+			pad := 42 - lipgloss.Width(label)
+			if pad < 0 {
+				pad = 0
+			}
+			paddedLabel := label + strings.Repeat(" ", pad)
+			action := "[ Unmute ]"
+			rowText := paddedLabel + "  " + action
+			if i == m.settingsMutedIdx {
+				rows = append(rows, m.styles.itemSelected.Render("▸ "+rowText))
+			} else {
+				rows = append(rows, "  "+m.styles.itemNormal.Render(paddedLabel+"  ")+m.styles.statusKey.Render(action))
+			}
+			relHits = append(relHits, clickRect{x1: 0, y1: lineY, x2: 64, y2: lineY + 1, idx: i})
+		}
+		if end < len(muted) {
+			rows = append(rows, m.styles.subtle.Render(fmt.Sprintf("  ↓ %d more below", len(muted)-end)))
+		}
+		rows = append(rows, "")
+	}
+
+	backY := len(rows)
+	rows = append(rows, m.styles.statusKey.Render("← Back to Settings (Esc)"))
+	relHits = append(relHits, clickRect{x1: 0, y1: backY, x2: 32, y2: backY + 1, idx: -1})
 	return strings.Join(rows, "\n"), relHits
 }

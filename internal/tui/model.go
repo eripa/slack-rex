@@ -283,25 +283,27 @@ type Model struct {
 	emojiIdx       int
 	emojiForInsert bool // true: insert into composer; false: react to selected message
 
-	statusLine      string
-	statusSeq       uint64
-	errLine         string
-	errSeq          uint64
-	typingNotice    string
-	latestVersion   string
-	updateURL       string
-	cfg             config.Config
-	cfgLoaded       bool
-	svcInfo         service.Info
-	settingsIdx     int
-	sel             textSelection
-	lastScreenLines []string
-	previewName     string
-	previewPath     string
-	previewImg      image.Image
-	previewCols     int
-	previewRows     int
-	frameImages     []tea.Image
+	statusLine        string
+	statusSeq         uint64
+	errLine           string
+	errSeq            uint64
+	typingNotice      string
+	latestVersion     string
+	updateURL         string
+	cfg               config.Config
+	cfgLoaded         bool
+	svcInfo           service.Info
+	settingsIdx       int
+	settingsMutedView bool
+	settingsMutedIdx  int
+	sel               textSelection
+	lastScreenLines   []string
+	previewName       string
+	previewPath       string
+	previewImg        image.Image
+	previewCols       int
+	previewRows       int
+	frameImages       []tea.Image
 
 	// Exact screen hit-boxes recorded during View() for click accuracy.
 	sidebarSettingsRect clickRect
@@ -382,7 +384,7 @@ func NewModel(opts Options) *Model {
 		userByID:           make(map[string]store.User),
 		presenceByUser:     make(map[string]string),
 		draftsByKey:        make(map[string]store.Draft),
-		collapsedSections:  map[string]bool{"MUTED": true, "OLDER": true},
+		collapsedSections:  map[string]bool{"OLDER": true},
 		sidebarFilter:      sf,
 		inlineImages:       make(map[string]*inlineImageState),
 		avatars:            make(map[string]*avatarState),
@@ -1250,6 +1252,8 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			m.sidebarFilter.Blur()
 			m.modal = modalSettings
 			m.settingsIdx = 0
+			m.settingsMutedView = false
+			m.settingsMutedIdx = 0
 			return m, m.loadSettingsCmd()
 		}
 		if m.sidebarFilterRect.contains(mouse.X, mouse.Y) {
@@ -1410,8 +1414,7 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 	case modalSettings:
 		for _, r := range m.modalItemHits {
 			if r.contains(x, y) {
-				m.settingsIdx = r.idx
-				return m.activateSettingsItem(r.idx)
+				return m.handleSettingsClick(r.idx)
 			}
 		}
 
@@ -1685,6 +1688,8 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case ",", "S":
 		m.modal = modalSettings
 		m.settingsIdx = 0
+		m.settingsMutedView = false
+		m.settingsMutedIdx = 0
 		return m, m.loadSettingsCmd()
 	case "i", "a":
 		m.setFocus(focusComposer)
@@ -1806,28 +1811,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		if target != nil {
 			ch := *target
-			nextMuted := !ch.IsMuted
-			verb := "Muted"
-			if !nextMuted {
-				verb = "Unmuted"
-			}
-			// Optimistically update mute state so the channel disappears from Unreads immediately.
-			for i := range m.channels {
-				if m.channels[i].TeamID == ch.TeamID && m.channels[i].ID == ch.ID {
-					m.channels[i].IsMuted = nextMuted
-					m.channelByID[ch.ID] = m.channels[i]
-					break
-				}
-			}
-			if m.activeChan != nil && m.activeChan.ID == ch.ID {
-				m.activeChan.IsMuted = nextMuted
-			}
-			m.rebuildSidebarRows()
-			statusCmd := m.setStatus(verb + " " + ch.DisplayName)
-			return m, tea.Batch(statusCmd, func() tea.Msg {
-				err := m.client.Call(m.ctx, "mute", rpc.MuteParams{TeamID: ch.TeamID, Channel: ch.ID, Muted: nextMuted}, nil)
-				return actionResultMsg{status: verb + " " + ch.DisplayName, err: err, reInbox: true}
-			})
+			return m, m.setChannelMuted(ch, !ch.IsMuted)
 		}
 	case "A":
 		m.openModal(modalUpload, "Path to file to upload…")
@@ -2264,7 +2248,12 @@ func (m *Model) openModal(kind modalKind, placeholder string) {
 func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	if key == "esc" {
+		if m.modal == modalSettings && m.settingsMutedView {
+			m.settingsMutedView = false
+			return m, nil
+		}
 		m.modal = modalNone
+		m.settingsMutedView = false
 		m.modalInput.Blur()
 		return m, nil
 	}
@@ -2277,25 +2266,7 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case modalSettings:
-		items := m.settingsItems()
-		switch key {
-		case ",", "q", "S":
-			m.modal = modalNone
-			return m, nil
-		case "j", "down", "ctrl+n":
-			if m.settingsIdx < len(items)-1 {
-				m.settingsIdx++
-			}
-			return m, nil
-		case "k", "up", "ctrl+p":
-			if m.settingsIdx > 0 {
-				m.settingsIdx--
-			}
-			return m, nil
-		case "enter", " ", "space", "l", "right", "h", "left":
-			return m.activateSettingsItem(m.settingsIdx)
-		}
-		return m, nil
+		return m.handleSettingsKey(key)
 
 	case modalImagePreview:
 		if key == "o" && m.previewPath != "" {

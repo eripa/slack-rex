@@ -617,3 +617,66 @@ func TestSidebarPresenceAppsCollapsibleAndFuzzyFilter(t *testing.T) {
 		t.Fatalf("expected Esc to exit and clear sidebar filter")
 	}
 }
+
+func TestMutedChannelsHiddenFromSidebarAndUnmutedInSettings(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	m.unreadsOnly = false
+	recentTS := fmt.Sprintf("%d.000100", time.Now().Add(-1*time.Hour).Unix())
+	m.channels = []store.Channel{
+		{TeamID: "T1", ID: "C1", DisplayName: "#general", Kind: "channel", LatestTS: recentTS},
+		{TeamID: "T1", ID: "C2", DisplayName: "#noisy-alerts", Kind: "channel", IsMuted: true, UnreadCount: 12, LatestTS: recentTS},
+		{TeamID: "T1", ID: "C3", DisplayName: "#secret-muted", Kind: "private", IsPrivate: true, IsMuted: true, LatestTS: recentTS},
+	}
+	m.activeChan = &m.channels[0]
+	m.rebuildSidebarRows()
+
+	// Muted channels must be completely hidden from the sidebar (no MUTED section either).
+	plain := ansi.Strip(m.View().Content)
+	if strings.Contains(plain, "#noisy-alerts") || strings.Contains(plain, "secret-muted") || strings.Contains(plain, "MUTED") {
+		t.Fatalf("muted channels must be hidden from sidebar:\n%s", plain)
+	}
+	if got := m.selectableSidebarCount(); got != 1 {
+		t.Fatalf("expected only 1 visible unmuted channel in sidebar, got %d", got)
+	}
+
+	// Open Settings -> navigate to "Muted channels" -> open sub-view.
+	m.Update(tea.KeyPressMsg{Code: ',', Text: ","})
+	if m.modal != modalSettings {
+		t.Fatalf("expected modalSettings, got %v", m.modal)
+	}
+	settingsPlain := ansi.Strip(m.View().Content)
+	if !strings.Contains(settingsPlain, "Muted channels") || !strings.Contains(settingsPlain, "2 channels") {
+		t.Fatalf("expected Settings to show 2 muted channels:\n%s", settingsPlain)
+	}
+	// Move down twice to "Muted channels" (index 2) and press Enter.
+	m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !m.settingsMutedView {
+		t.Fatalf("expected Enter on Muted channels to open muted list sub-view")
+	}
+	mutedPlain := ansi.Strip(m.View().Content)
+	if !strings.Contains(mutedPlain, "#noisy-alerts") || !strings.Contains(mutedPlain, "secret-muted") || !strings.Contains(mutedPlain, "[ Unmute ]") {
+		t.Fatalf("expected muted channels list in Settings:\n%s", mutedPlain)
+	}
+
+	// Press Enter to unmute the first muted channel (#noisy-alerts).
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if got := len(m.mutedChannelsList()); got != 1 {
+		t.Fatalf("expected 1 remaining muted channel after unmute, got %d", got)
+	}
+	if got := m.selectableSidebarCount(); got != 2 {
+		t.Fatalf("expected unmuted channel to immediately return to sidebar (count 2), got %d", got)
+	}
+
+	// Esc returns from Muted Channels sub-view back to main Settings, second Esc closes Settings.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.modal != modalSettings || m.settingsMutedView {
+		t.Fatalf("expected first Esc to return to main Settings view, got modal=%v mutedView=%v", m.modal, m.settingsMutedView)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.modal != modalNone {
+		t.Fatalf("expected second Esc to close Settings modal")
+	}
+}

@@ -99,15 +99,19 @@ func (m *Model) rebuildSidebarRows() {
 	filtering := query != ""
 
 	var mentions, unreadDMs, drafts, unreadChans []store.Channel
-	var starred, allChans, humanDMs, groupDMs, appDMs, mutedChans, olderChans []store.Channel
+	var starred, allChans, humanDMs, groupDMs, appDMs, olderChans []store.Channel
 	now := time.Now()
 
 	for _, c := range m.channels {
+		// Muted channels stay completely hidden from the sidebar (manage/unmute in Settings).
+		if c.IsMuted {
+			continue
+		}
 		if filtering && !matchesSidebarFilter(c, query) {
 			continue
 		}
 		_, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]
-		isUnread := !c.IsMuted && (c.UnreadCount > 0 || c.MentionCount > 0)
+		isUnread := c.UnreadCount > 0 || c.MentionCount > 0
 		isActive := m.activeChan != nil && m.activeChan.ID == c.ID
 		isSelfDM := c.Kind == "dm" && c.DMUserID != "" && c.DMUserID == m.selfUserIDForTeam(c.TeamID)
 
@@ -140,8 +144,6 @@ func (m *Model) rebuildSidebarRows() {
 			}
 		case !filtering && c.IsStarred:
 			starred = append(starred, c)
-		case !filtering && c.IsMuted && !isActive:
-			mutedChans = append(mutedChans, c)
 		case !filtering && !isActive && !isSelfDM && !m.isUserOnline(c.DMUserID) && isStaleConversation(c, now):
 			olderChans = append(olderChans, c)
 		case m.isAppDM(c):
@@ -155,7 +157,7 @@ func (m *Model) rebuildSidebarRows() {
 		}
 	}
 
-	// Sort channels alphabetically (muted ones live in their own collapsed section).
+	// Sort channels alphabetically.
 	sort.SliceStable(allChans, func(i, j int) bool {
 		return strings.ToLower(allChans[i].DisplayName) < strings.ToLower(allChans[j].DisplayName)
 	})
@@ -189,9 +191,6 @@ func (m *Model) rebuildSidebarRows() {
 			return appDMs[i].LatestTS > appDMs[j].LatestTS
 		}
 		return strings.ToLower(appDMs[i].DisplayName) < strings.ToLower(appDMs[j].DisplayName)
-	})
-	sort.SliceStable(mutedChans, func(i, j int) bool {
-		return strings.ToLower(mutedChans[i].DisplayName) < strings.ToLower(mutedChans[j].DisplayName)
 	})
 	sort.SliceStable(olderChans, func(i, j int) bool {
 		if olderChans[i].LatestTS != olderChans[j].LatestTS {
@@ -248,7 +247,6 @@ func (m *Model) rebuildSidebarRows() {
 		appendGroup("CHANNELS", "CHANNELS", allChans, "")
 		appendGroup("DMS", "DIRECT MESSAGES", allDMs, dmMeta)
 		appendGroup("APPS", "APPS", appDMs, "")
-		appendGroup("MUTED", "MUTED", mutedChans, "")
 		appendGroup("OLDER", "OLDER (30d+)", olderChans, "")
 	}
 
