@@ -72,6 +72,9 @@ type MessagesParams struct {
 	Channel string `json:"channel"`
 	Limit   int    `json:"limit,omitempty"`
 	Refresh bool   `json:"refresh,omitempty"`
+	// Around, when set to a top-level message ts, extends the result back far
+	// enough to include that message (fetching it from Slack if uncached).
+	Around string `json:"around,omitempty"`
 }
 
 // MessagesResult returns the resolved channel and its messages.
@@ -144,12 +147,23 @@ type MuteParams struct {
 	Muted   bool   `json:"muted"`
 }
 
-// SearchParams runs local FTS5 or Slack remote search.
+// SearchParams runs hybrid, local FTS5, semantic vector, or Slack remote search.
 type SearchParams struct {
 	TeamID string `json:"team_id,omitempty"`
 	Query  string `json:"query"`
+	Mode   string `json:"mode,omitempty"` // "hybrid" | "local" | "semantic" | "remote"
 	Limit  int    `json:"limit,omitempty"`
 	Remote bool   `json:"remote,omitempty"`
+}
+
+// SearchResult wraps search hits with semantic indexing status metadata.
+type SearchResult struct {
+	Results          []store.Message `json:"results"`
+	Mode             string          `json:"mode"`
+	SemanticProvider string          `json:"semantic_provider,omitempty"`
+	IndexedCount     int             `json:"indexed_count,omitempty"`
+	TotalCount       int             `json:"total_count,omitempty"`
+	SemanticNote     string          `json:"semantic_note,omitempty"`
 }
 
 // UploadParams uploads a local file to Slack.

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -249,5 +250,103 @@ func TestUnreadThreadsLifecycleAndInbox(t *testing.T) {
 	listAfter, _ := st.ListUnreadThreads("T1", false)
 	if len(listAfter) != 0 {
 		t.Fatalf("expected 0 unread threads after MarkThreadRead, got %+v", listAfter)
+	}
+}
+
+func TestListMessagesThroughIncludesTarget(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "through.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ts := func(i int) string { return fmt.Sprintf("17000%05d.000100", i) }
+	for i := 0; i < 100; i++ {
+		if err := st.UpsertMessage(Message{TeamID: "T1", ChannelID: "C1", TS: ts(i), Text: "m"}); err != nil {
+			t.Fatalf("UpsertMessage: %v", err)
+		}
+	}
+	// Thread replies are not top-level and must not count toward the window.
+	if err := st.UpsertMessage(Message{TeamID: "T1", ChannelID: "C1", TS: "1700000050.000200", ThreadTS: ts(50), Text: "reply"}); err != nil {
+		t.Fatalf("UpsertMessage reply: %v", err)
+	}
+
+	if ok, _ := st.HasMessage("T1", "C1", ts(20)); !ok {
+		t.Fatalf("HasMessage should find cached message")
+	}
+	if ok, _ := st.HasMessage("T1", "C1", "1.0"); ok {
+		t.Fatalf("HasMessage should not find missing message")
+	}
+
+	msgs, err := st.ListMessagesThrough("T1", "C1", ts(20), 10, 60, 1000)
+	if err != nil {
+		t.Fatalf("ListMessagesThrough: %v", err)
+	}
+	if len(msgs) != 90 || msgs[0].TS != ts(10) || msgs[len(msgs)-1].TS != ts(99) {
+		t.Fatalf("expected 90 msgs %s..%s, got %d %s..%s", ts(10), ts(99), len(msgs), msgs[0].TS, msgs[len(msgs)-1].TS)
+	}
+
+	// Recent targets still get the normal minimum page.
+	msgs, _ = st.ListMessagesThrough("T1", "C1", ts(95), 10, 60, 1000)
+	if len(msgs) != 60 {
+		t.Fatalf("expected min page of 60, got %d", len(msgs))
+	}
+
+	// The cap wins over reaching the target.
+	msgs, _ = st.ListMessagesThrough("T1", "C1", ts(0), 10, 60, 75)
+	if len(msgs) != 75 {
+		t.Fatalf("expected cap of 75, got %d", len(msgs))
+	}
+}
+
+func TestSmartSearchFiltersAndSemanticVectors(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "search.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertWorkspace(Workspace{TeamID: "T1", Name: "Acme", UserID: "U_ME"})
+	_ = st.UpsertUsers([]User{
+		{TeamID: "T1", ID: "U1", Name: "tyler", RealName: "Tyler Mann", DisplayName: "Tyler"},
+		{TeamID: "T1", ID: "U2", Name: "alice", RealName: "Alice Johnson", DisplayName: "Alice"},
+	})
+	_ = st.UpsertChannels([]Channel{
+		{TeamID: "T1", ID: "C1", Name: "engineering", Kind: "channel"},
+		{TeamID: "T1", ID: "C2", Name: "random", Kind: "channel"},
+	})
+	_ = st.UpsertMessage(Message{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", UserID: "U1", Text: "Running a headless browser inside our terminal tool works great"})
+	_ = st.UpsertMessage(Message{TeamID: "T1", ChannelID: "C2", TS: "1700002000.000100", ThreadTS: "1700001900.000100", UserID: "U2", Text: "Check out this browser screenshot", Files: []FileAttachment{{ID: "F1", Name: "screen.png"}}})
+
+	// Non-contiguous multi-word prefix query must match ("terminal browser" -> "headless browser ... terminal") AND hydrate ChannelName!
+	hits, err := st.SearchLocal("T1", "terminal brows", 10)
+	if err != nil || len(hits) != 1 || hits[0].ChannelName != "#engineering" {
+		t.Fatalf("expected 1 hydrated hit in #engineering, got %+v err=%v", hits, err)
+	}
+
+	// Structured filters: from:@alice has:file is:thread
+	fhits, err := st.SearchLocal("T1", "from:@alice has:file is:thread", 10)
+	if err != nil || len(fhits) != 1 || fhits[0].ChannelID != "C2" {
+		t.Fatalf("expected 1 filtered hit from Alice in C2, got %+v err=%v", fhits, err)
+	}
+
+	// Semantic vector storage + cosine search + stats
+	need, err := st.MessagesNeedingEmbeddings("T1", "nomic-embed-text", 10)
+	if err != nil || len(need) != 2 {
+		t.Fatalf("expected 2 messages needing embeddings, got %d err=%v", len(need), err)
+	}
+	if err := st.UpsertEmbeddings("nomic-embed-text", []MessageEmbedding{
+		{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", Vector: []float32{1, 0, 0}},
+		{TeamID: "T1", ChannelID: "C2", TS: "1700002000.000100", Vector: []float32{0, 1, 0}},
+	}); err != nil {
+		t.Fatalf("UpsertEmbeddings: %v", err)
+	}
+	indexed, total, _ := st.EmbeddingStats("T1", "nomic-embed-text")
+	if indexed != 2 || total != 2 {
+		t.Fatalf("expected EmbeddingStats 2/2, got %d/%d", indexed, total)
+	}
+	semHits, err := st.SearchSemantic("T1", []float32{0.95, 0.05, 0}, "nomic-embed-text", "headless cli web", 5)
+	if err != nil || len(semHits) != 1 || semHits[0].ChannelID != "C1" || semHits[0].MatchSource != "semantic" {
+		t.Fatalf("unexpected SearchSemantic results: %+v err=%v", semHits, err)
 	}
 }

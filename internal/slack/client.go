@@ -722,6 +722,30 @@ func (c *Client) ConversationsHistory(ctx context.Context, channelID, oldest str
 	return out, nil
 }
 
+// ConversationsHistoryAt fetches up to limit messages at and before latest (inclusive).
+func (c *Client) ConversationsHistoryAt(ctx context.Context, channelID, latest string, limit int) ([]store.Message, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	params := url.Values{
+		"channel":   {channelID},
+		"latest":    {latest},
+		"inclusive": {"true"},
+		"limit":     {strconv.Itoa(limit)},
+	}
+	var resp struct {
+		Messages []rawMessage `json:"messages"`
+	}
+	if err := c.postForm(ctx, "conversations.history", params, &resp); err != nil {
+		return nil, err
+	}
+	out := make([]store.Message, 0, len(resp.Messages))
+	for _, rm := range resp.Messages {
+		out = append(out, convertRawMessage(c.teamID, channelID, rm))
+	}
+	return out, nil
+}
+
 // ConversationsReplies fetches all messages in a thread.
 func (c *Client) ConversationsReplies(ctx context.Context, channelID, threadTS string, limit int) ([]store.Message, error) {
 	if limit <= 0 {
@@ -1075,11 +1099,12 @@ func (c *Client) SearchMessages(ctx context.Context, query string, count int) ([
 	var resp struct {
 		Messages struct {
 			Matches []struct {
-				TS       string `json:"ts"`
-				User     string `json:"user"`
-				Username string `json:"username"`
-				Text     string `json:"text"`
-				Channel  struct {
+				TS        string `json:"ts"`
+				User      string `json:"user"`
+				Username  string `json:"username"`
+				Text      string `json:"text"`
+				Permalink string `json:"permalink"`
+				Channel   struct {
 					ID   string `json:"id"`
 					Name string `json:"name"`
 				} `json:"channel"`
@@ -1095,6 +1120,7 @@ func (c *Client) SearchMessages(ctx context.Context, query string, count int) ([
 			TeamID:     c.teamID,
 			ChannelID:  m.Channel.ID,
 			TS:         m.TS,
+			ThreadTS:   permalinkThreadTS(m.Permalink),
 			UserID:     m.User,
 			Username:   m.Username,
 			AuthorName: m.Username,
@@ -1102,6 +1128,19 @@ func (c *Client) SearchMessages(ctx context.Context, query string, count int) ([
 		})
 	}
 	return out, nil
+}
+
+// permalinkThreadTS extracts the parent thread ts that Slack appends to
+// permalinks of thread replies (…/p1700000001000200?thread_ts=1700000000.000100).
+func permalinkThreadTS(permalink string) string {
+	if permalink == "" {
+		return ""
+	}
+	u, err := url.Parse(permalink)
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get("thread_ts")
 }
 
 // UploadFile uploads a local file into a Slack channel/thread using the v2 external upload API.

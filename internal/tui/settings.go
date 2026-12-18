@@ -14,6 +14,7 @@ import (
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/service"
 	"github.com/kvkenyon/slack-rex/internal/store"
+	"github.com/kvkenyon/slack-rex/internal/version"
 )
 
 type settingsItem struct {
@@ -138,11 +139,25 @@ func (m *Model) settingsItems() []settingsItem {
 		mutedLabel = fmt.Sprintf("%d channels →", mutedCount)
 	}
 
+	embedLabel := "Auto (Ollama/OpenAI/Gemini)"
+	switch strings.ToLower(m.cfg.EmbedProvider) {
+	case "ollama":
+		embedLabel = "Ollama (local)"
+	case "openai":
+		embedLabel = "OpenAI API"
+	case "gemini":
+		embedLabel = "Gemini API"
+	case "off":
+		embedLabel = "Off"
+	}
+
 	items := []settingsItem{
 		{id: "copy_on_select", label: "Copy on mouse drag", value: onOff(m.cfg.CopyOnSelect), hint: "Drag text to copy via OSC 52 + clipboard"},
 		{id: "unreads_only", label: "Default sidebar view", value: sidebarMode, hint: "Applies now and on next launch"},
 		{id: "muted_channels", label: "Muted channels", value: mutedLabel, hint: "View and unmute hidden channels"},
-		{id: "notify_dms", label: "Notify on DMs", value: onOff(m.cfg.NotifyDMs), hint: "Rex OSC 7501 attention pills for DMs"},
+		{id: "embed_provider", label: "Semantic search", value: embedLabel, hint: "Embeddings backend for Hybrid & Semantic search"},
+		{id: "desktop_notify", label: "Desktop notifications", value: onOff(m.cfg.DesktopNotifications), hint: "Native macOS/Linux alerts for DMs, @mentions & threads"},
+		{id: "notify_dms", label: "Notify on DMs", value: onOff(m.cfg.NotifyDMs), hint: "Desktop & Rex alerts for direct messages"},
 		{id: "notify_mentions", label: "Notify on @mentions", value: onOff(m.cfg.NotifyMentions), hint: "Rex OSC 7501 pills for mentions"},
 		{id: "notify_threads", label: "Notify on threads", value: onOff(m.cfg.NotifyThreads), hint: "Thread activity alerts"},
 		{id: "debounce", label: "Mark-read debounce", value: fmt.Sprintf("%ds", m.cfg.MarkReadDebounceS), hint: "Delay before syncing read cursors"},
@@ -183,6 +198,26 @@ func (m *Model) activateSettingsItem(idx int) (tea.Model, tea.Cmd) {
 			mode = "Unreads Only"
 		}
 		return m, m.saveSettingsCmd(cfg, "Default sidebar view: "+mode)
+	case "embed_provider":
+		order := []string{"auto", "ollama", "openai", "gemini", "off"}
+		cur := strings.ToLower(cfg.EmbedProvider)
+		if cur == "" {
+			cur = "auto"
+		}
+		next := order[0]
+		for i, v := range order {
+			if v == cur {
+				next = order[(i+1)%len(order)]
+				break
+			}
+		}
+		cfg.EmbedProvider = next
+		m.cfg = cfg
+		return m, m.saveSettingsCmd(cfg, "Semantic search provider: "+next)
+	case "desktop_notify":
+		cfg.DesktopNotifications = !cfg.DesktopNotifications
+		m.cfg = cfg
+		return m, m.saveSettingsCmd(cfg, fmt.Sprintf("Desktop notifications: %v", cfg.DesktopNotifications))
 	case "notify_dms":
 		cfg.NotifyDMs = !cfg.NotifyDMs
 		m.cfg = cfg
@@ -395,8 +430,12 @@ func (m *Model) renderSettingsModal() (string, []clickRect) {
 
 	var rows []string
 	var relHits []clickRect
+	verLabel := version.Version
+	if m.daemonVersion != "" && m.daemonVersion != version.Version {
+		verLabel += " (daemon " + m.daemonVersion + ")"
+	}
 	rows = append(rows,
-		m.styles.header.Render("Settings"),
+		m.styles.header.Render("Settings")+"  "+m.styles.subtle.Render(verLabel),
 		m.styles.subtle.Render("j/k navigate · Enter/Space toggle · Esc close"),
 		"",
 	)

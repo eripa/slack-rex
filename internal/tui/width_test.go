@@ -862,3 +862,127 @@ func TestTypingNoticeExpiryAndThreadDrawerHidesReplyCount(t *testing.T) {
 		t.Fatalf("main timeline should still show reply count hint:\n%s", timelinePane)
 	}
 }
+
+func TestComposerAutocompleteAndWireExpansion(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	chEng := store.Channel{TeamID: "T1", ID: "C1", Name: "engineering", DisplayName: "#engineering", Kind: "channel"}
+	chOps := store.Channel{TeamID: "T1", ID: "C2", Name: "ops-alerts", DisplayName: "#ops-alerts", Kind: "private", IsPrivate: true}
+	m.channels = []store.Channel{chEng, chOps}
+	m.channelByID = map[string]store.Channel{"C1": chEng, "C2": chOps}
+	m.userByID["U1"] = store.User{TeamID: "T1", ID: "U1", Name: "alice", RealName: "Alice Johnson", DisplayName: "Alice"}
+	m.userByID["U2"] = store.User{TeamID: "T1", ID: "U2", Name: "bob", RealName: "Bob Smith", DisplayName: "Bob"}
+	m.presenceByUser["U1"] = "active"
+	m.activeChan = &chEng
+	m.setFocus(focusComposer)
+
+	// 1. Typing "Hey @al" opens Mentions autocomplete with Alice first; Tab accepts readable "@Alice " and records "<@U1>".
+	for _, r := range "Hey @al" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	if !m.acActive || m.acTrigger != '@' || len(m.acItems) == 0 {
+		t.Fatalf("expected active '@' autocomplete popup, got active=%v trigger=%q items=%d", m.acActive, m.acTrigger, len(m.acItems))
+	}
+	popup := ansi.Strip(m.renderComposer(80, false))
+	if !strings.Contains(popup, "Mentions") || !strings.Contains(popup, "@Alice") {
+		t.Fatalf("expected Mentions popup with @Alice:\n%s", popup)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.acActive {
+		t.Fatalf("expected Tab to accept and close autocomplete popup")
+	}
+	if got := m.composer.Value(); got != "Hey @Alice " {
+		t.Fatalf("expected readable composer value 'Hey @Alice ', got %q", got)
+	}
+
+	// 2. Typing "#op" opens Channels popup; Enter accepts "#ops-alerts " (without sending!) and records "<#C2|ops-alerts>".
+	for _, r := range "check #op" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	if !m.acActive || m.acTrigger != '#' || len(m.acItems) == 0 {
+		t.Fatalf("expected active '#' autocomplete popup")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.focus != focusComposer {
+		t.Fatalf("Enter while autocomplete is open must accept suggestion, not send message")
+	}
+	if !strings.Contains(m.composer.Value(), "#ops-alerts ") {
+		t.Fatalf("expected '#ops-alerts ' inserted, got %q", m.composer.Value())
+	}
+
+	// 3. Typing ":rock" opens Emojis popup; Enter inserts 🚀.
+	for _, r := range ":rock" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	if !m.acActive || m.acTrigger != ':' || len(m.acItems) == 0 {
+		t.Fatalf("expected active ':' emoji autocomplete popup")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if !strings.Contains(m.composer.Value(), "🚀") {
+		t.Fatalf("expected 🚀 inserted from emoji autocomplete, got %q", m.composer.Value())
+	}
+
+	// 4. Wire expansion converts readable mentions/channels into Slack wire format on send!
+	expanded := m.expandComposerWireTokens(strings.TrimSpace(m.composer.Value()))
+	if !strings.Contains(expanded, "<@U1>") || !strings.Contains(expanded, "<#C2|ops-alerts>") {
+		t.Fatalf("expected Slack wire tokens in expanded text, got %q", expanded)
+	}
+
+	// 5. Esc dismisses popup while keeping focus inside composer.
+	for _, r := range "@b" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	if !m.acActive {
+		t.Fatalf("expected '@' popup to reopen for '@b'")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.acActive || m.focus != focusComposer {
+		t.Fatalf("expected first Esc to dismiss autocomplete while staying in composer, active=%v focus=%v", m.acActive, m.focus)
+	}
+}
+
+func TestTelescopeSplitSearchModal(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.client = nil
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	ch := store.Channel{TeamID: "T1", ID: "C0AUK2YHZUG", DisplayName: "#ai-tools", Kind: "channel"}
+	m.channels = []store.Channel{ch}
+	m.channelByID = map[string]store.Channel{"C0AUK2YHZUG": ch}
+	m.activeChan = &ch
+
+	m.modal = modalSearch
+	m.searchMode = "hybrid"
+	m.searchSemanticProvider = "ollama · nomic-embed-text"
+	m.searchIndexedCount = 120
+	m.searchTotalCount = 120
+	m.modalInput.SetValue("terminal browser")
+	m.searchRes = []store.Message{
+		{
+			TeamID: "T1", ChannelID: "C0AUK2YHZUG", ChannelName: "#ai-tools",
+			TS: "1700001000.000100", AuthorName: "Tyler Mann",
+			Text:        "`terminal-browser` is a fun one too with split panes",
+			MatchSource: "hybrid",
+		},
+	}
+
+	plain := ansi.Strip(m.View().Content)
+	if strings.Contains(plain, "C0AUK2YHZUG") {
+		t.Fatalf("search pane must show resolved #ai-tools name, not raw channel ID:\n%s", plain)
+	}
+	if !strings.Contains(plain, "#ai-tools") || !strings.Contains(plain, "Hybrid") || !strings.Contains(plain, "Semantic") || !strings.Contains(plain, "Tyler Mann") {
+		t.Fatalf("expected Telescope search pane with channel name, mode tabs, and preview:\n%s", plain)
+	}
+	if !strings.Contains(plain, "│") {
+		t.Fatalf("expected 2-column split separator in Telescope search pane:\n%s", plain)
+	}
+
+	// Tab cycles search mode: hybrid -> local -> semantic -> remote.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.activeSearchMode() != "local" {
+		t.Fatalf("expected Tab to switch to local mode, got %q", m.activeSearchMode())
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.activeSearchMode() != "semantic" {
+		t.Fatalf("expected second Tab to switch to semantic mode, got %q", m.activeSearchMode())
+	}
+}

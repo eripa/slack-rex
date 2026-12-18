@@ -669,12 +669,13 @@ func runSearch(paths config.Paths, args []string) {
 	fs := flag.NewFlagSet("search", flag.ExitOnError)
 	team := fs.String("team", "", "Workspace team ID")
 	limit := fs.Int("limit", 20, "Max results")
-	remote := fs.Bool("remote", false, "Query Slack server search API instead of local FTS5 cache")
+	mode := fs.String("mode", "", "Search mode: hybrid | local | semantic | remote")
+	remote := fs.Bool("remote", false, "Query Slack server search API instead of local cache")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	_ = fs.Parse(args)
 
 	if fs.NArg() < 1 {
-		fatal(fmt.Errorf("usage: slack-rex search [--remote] [--json] <query...>"))
+		fatal(fmt.Errorf("usage: slack-rex search [--mode hybrid|local|semantic|remote] [--remote] [--json] <query...>"))
 	}
 	q := strings.Join(fs.Args(), " ")
 	cl := rpc.NewClient(paths.SocketPath)
@@ -682,6 +683,7 @@ func runSearch(paths config.Paths, args []string) {
 	if err := cl.Call(context.Background(), "search", rpc.SearchParams{
 		TeamID: *team,
 		Query:  q,
+		Mode:   *mode,
 		Limit:  *limit,
 		Remote: *remote,
 	}, &msgs); err != nil {

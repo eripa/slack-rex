@@ -273,3 +273,52 @@ func TestParseThreadsViewPayload(t *testing.T) {
 		t.Fatalf("unexpected wrapper parsed thread: %+v", got2)
 	}
 }
+
+func TestSearchMessagesThreadTSAndHistoryAt(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.URL.Path {
+		case "/search.messages":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"messages": map[string]any{"matches": []map[string]any{
+					{"ts": "1700000005.000900", "text": "reply", "channel": map[string]any{"id": "C1"},
+						"permalink": "https://acme.slack.com/archives/C1/p1700000005000900?thread_ts=1700000005.000100&cid=C1"},
+					{"ts": "1700000006.000100", "text": "top", "channel": map[string]any{"id": "C1"},
+						"permalink": "https://acme.slack.com/archives/C1/p1700000006000100"},
+				}},
+			})
+		case "/conversations.history":
+			if r.Form.Get("latest") != "1700000005.000100" || r.Form.Get("inclusive") != "true" {
+				t.Errorf("unexpected history params: %v", r.Form)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":       true,
+				"messages": []map[string]any{{"ts": "1700000005.000100", "text": "parent"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	cl := NewClient("T1", "xoxc-test", "xoxd-cookie")
+	cl.SetBaseURL("https://mock.slack.test")
+	cl.SetHTTPClient(&http.Client{Transport: handlerRoundTripper{h: h}})
+	cl.minGap = 0
+	ctx := context.Background()
+
+	res, err := cl.SearchMessages(ctx, "needle", 10)
+	if err != nil || len(res) != 2 {
+		t.Fatalf("SearchMessages: %+v err=%v", res, err)
+	}
+	if res[0].ThreadTS != "1700000005.000100" {
+		t.Fatalf("expected reply thread_ts from permalink, got %q", res[0].ThreadTS)
+	}
+	if res[1].ThreadTS != "" {
+		t.Fatalf("top-level hit should have no thread_ts, got %q", res[1].ThreadTS)
+	}
+
+	msgs, err := cl.ConversationsHistoryAt(ctx, "C1", "1700000005.000100", 20)
+	if err != nil || len(msgs) != 1 || msgs[0].TS != "1700000005.000100" || msgs[0].ChannelID != "C1" {
+		t.Fatalf("ConversationsHistoryAt: %+v err=%v", msgs, err)
+	}
+}

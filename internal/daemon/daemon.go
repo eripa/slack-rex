@@ -16,12 +16,17 @@ import (
 
 	"github.com/kvkenyon/slack-rex/internal/auth"
 	"github.com/kvkenyon/slack-rex/internal/config"
+	"github.com/kvkenyon/slack-rex/internal/embed"
+	"github.com/kvkenyon/slack-rex/internal/notify"
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/slack"
 	"github.com/kvkenyon/slack-rex/internal/store"
 	"github.com/kvkenyon/slack-rex/internal/updater"
 	"github.com/kvkenyon/slack-rex/internal/version"
 )
+
+// maxAroundMessages caps how far back a jump-to-message request widens the timeline.
+const maxAroundMessages = 1000
 
 type workspaceRuntime struct {
 	creds     auth.WorkspaceCredentials
@@ -45,6 +50,7 @@ type Daemon struct {
 	authStore auth.Store
 	store     *store.Store
 	rpcServer *rpc.Server
+	notifier  *notify.Notifier
 
 	mu            sync.RWMutex
 	workspaces    map[string]*workspaceRuntime
@@ -53,6 +59,9 @@ type Daemon struct {
 	presence      map[string]string // teamID+"/"+userID -> "active" | "away"
 	latestVersion string
 	updateURL     string
+	embedder      embed.Provider
+	embedCfgKey   string
+	embedNote     string
 	stopFn        context.CancelFunc
 }
 
@@ -63,6 +72,7 @@ func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.
 		cfg:          cfg,
 		authStore:    authStore,
 		store:        st,
+		notifier:     notify.New(3 * time.Second),
 		workspaces:   make(map[string]*workspaceRuntime),
 		markQueue:    make(map[string]*pendingMark),
 		missingUsers: make(map[string]time.Time),
@@ -111,6 +121,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Periodic GitHub release check (for live update notifications & optional auto-update).
 	if os.Getenv("SLACK_REX_NO_UPDATE_CHECK") == "" && !version.IsDev() {
 		go d.runUpdateChecker(runCtx)
+	}
+
+	// Background semantic search indexer (no-op unless Ollama, OPENAI_API_KEY, or GEMINI_API_KEY is available).
+	if os.Getenv("SLACK_REX_NO_EMBED") == "" {
+		go d.runEmbeddingIndexer(runCtx)
 	}
 
 	// Optional cloud snapshot sync (iCloud Drive, Google Drive, Dropbox, or custom folder).
@@ -408,9 +423,11 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 		isThreadOnly := ev.Message.ThreadTS != "" && ev.Message.ThreadTS != ev.TS && ev.Message.Subtype != "thread_broadcast"
 		if ev.UserID != "" && ev.UserID != selfID {
 			isMention := containsMention(ev.Message.Text, selfID)
+			threadParticipates := false
 			if isThreadOnly {
 				// Thread-only replies do not mark the parent channel unread — track them as unread threads instead.
-				if isMention || d.store.UserParticipatesInThread(ev.TeamID, ev.ChannelID, ev.Message.ThreadTS, selfID) {
+				threadParticipates = isMention || d.store.UserParticipatesInThread(ev.TeamID, ev.ChannelID, ev.Message.ThreadTS, selfID)
+				if threadParticipates {
 					_ = d.store.IncrementUnreadThread(ev.TeamID, ev.ChannelID, ev.Message.ThreadTS, ev.TS, ev.Message.Text, isMention)
 					d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
 				}
@@ -418,6 +435,7 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 				_ = d.store.IncrementUnread(ev.TeamID, ev.ChannelID, ev.TS, isMention)
 				d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
 			}
+			d.maybeDesktopNotify(ev, isThreadOnly, threadParticipates, isMention)
 		}
 		d.rpcServer.Broadcast(rpc.Event{
 			Type:      "message",
@@ -493,6 +511,62 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 			})
 		}
 	}
+}
+
+func (d *Daemon) maybeDesktopNotify(ev slack.StreamEvent, isThreadOnly, threadParticipates, isMention bool) {
+	if d.notifier == nil || ev.Message == nil {
+		return
+	}
+	d.mu.RLock()
+	cfg := d.cfg
+	d.mu.RUnlock()
+	if !cfg.DesktopNotifications {
+		return
+	}
+	ch, err := d.store.ResolveChannel(ev.TeamID, ev.ChannelID)
+	if err != nil || ch.IsMuted {
+		return
+	}
+	isDM := ch.Kind == "dm" || ch.Kind == "mpim"
+	shouldNotify := false
+	switch {
+	case isMention && cfg.NotifyMentions:
+		shouldNotify = true
+	case isDM && cfg.NotifyDMs:
+		shouldNotify = true
+	case isThreadOnly && threadParticipates && cfg.NotifyThreads:
+		shouldNotify = true
+	}
+	if !shouldNotify {
+		return
+	}
+
+	author := ev.Message.Username
+	if author == "" && ev.UserID != "" {
+		if users, uerr := d.store.ListUsers(ev.TeamID); uerr == nil {
+			for _, u := range users {
+				if u.ID == ev.UserID {
+					author = u.BestName()
+					break
+				}
+			}
+		}
+	}
+	if author == "" {
+		author = "Slack"
+	}
+
+	title := "slack-rex · " + author
+	subtitle := ch.DisplayName
+	if isThreadOnly {
+		subtitle += " (thread)"
+	}
+	body := strings.TrimSpace(ev.Message.Text)
+	if body == "" && len(ev.Message.Files) > 0 {
+		body = "Sent " + ev.Message.Files[0].Name
+	}
+	key := ev.TeamID + "/" + ev.ChannelID
+	go d.notifier.Notify(key, title, subtitle, body)
 }
 
 func (d *Daemon) selfUserID(teamID string) string {
@@ -746,6 +820,7 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		d.cfg = nextCfg
 		d.mu.Unlock()
+		d.resetEmbedderCache()
 		if err := config.Save(d.paths.ConfigPath, nextCfg); err != nil {
 			return nil, err
 		}
@@ -819,8 +894,28 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 				}
 			}
 		}
+		list := func() ([]store.Message, error) { return d.store.ListMessages(ch.TeamID, ch.ID, limit) }
+		if p.Around != "" {
+			// Jumping to a search hit: make sure the target is cached, then widen
+			// the window so it is included.
+			if ok, _ := d.store.HasMessage(ch.TeamID, ch.ID, p.Around); !ok {
+				if rt, rerr := d.getRuntime(ch.TeamID); rerr == nil {
+					if fetched, ferr := rt.client.ConversationsHistoryAt(ctx, ch.ID, p.Around, 20); ferr == nil {
+						for _, m := range fetched {
+							_ = d.store.UpsertMessage(m)
+						}
+					}
+				}
+			}
+			list = func() ([]store.Message, error) {
+				return d.store.ListMessagesThrough(ch.TeamID, ch.ID, p.Around, 10, limit, maxAroundMessages)
+			}
+			if around, aerr := list(); aerr == nil {
+				msgs = around
+			}
+		}
 		if d.hydrateMissingUsers(ctx, ch.TeamID, collectUserIDsFromMessages(msgs)) {
-			msgs, _ = d.store.ListMessages(ch.TeamID, ch.ID, limit)
+			msgs, _ = list()
 		}
 		return rpc.MessagesResult{Channel: ch, Messages: msgs}, nil
 
@@ -1047,14 +1142,18 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if p.Remote {
-			rt, err := d.getRuntime(p.TeamID)
-			if err != nil {
-				return nil, err
-			}
-			return rt.client.SearchMessages(ctx, p.Query, p.Limit)
+		res, err := d.runSearch(ctx, p)
+		if err != nil {
+			return nil, err
 		}
-		return d.store.SearchLocal(p.TeamID, p.Query, p.Limit)
+		return res.Results, nil
+
+	case "search_v2":
+		var p rpc.SearchParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return d.runSearch(ctx, p)
 
 	case "upload":
 		var p rpc.UploadParams
