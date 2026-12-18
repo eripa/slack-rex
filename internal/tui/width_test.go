@@ -462,12 +462,24 @@ func TestAutoClearStatusYankSelectionAndSettings(t *testing.T) {
 		t.Fatalf("matching clearStatusMsg should reset statusLine, got %q", m.statusLine)
 	}
 
-	// 2. Vim yank extraction resolves mentions and alt-yank grabs links.
-	gotText := extractMessageCopyText(m.messages[0], m.userByID, m.channelByID)
-	if !strings.Contains(gotText, "@Alice") {
-		t.Fatalf("expected resolved @Alice in yanked message, got %q", gotText)
+	// 2. Vim yank extraction resolves mentions, links, and rich_text blocks without panicking (even with nil styles).
+	richMsg := store.Message{
+		TS:         "1797520002.000100",
+		UserID:     "U1",
+		AuthorName: "Alice",
+		Text:       "Hello <@U1> see https://example.com/pr/9",
+		Blocks: []json.RawMessage{
+			json.RawMessage(`{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Check "},{"type":"user","user_id":"U1"},{"type":"text","text":" "},{"type":"link","url":"https://example.com/pr/9","text":"PR #9"},{"type":"text","text":" "},{"type":"text","text":"go test","style":{"code":true}}]}]}`),
+		},
+		Attachments: []store.Attachment{
+			{AuthorName: "GitHub", Title: "PR #9", TitleLink: "https://example.com/pr/9", Footer: "repo"},
+		},
 	}
-	altText, altLabel := extractMessageAltCopyText(m.messages[0], m.userByID, m.channelByID)
+	gotText := extractMessageCopyText(richMsg, m.userByID, m.channelByID, nil)
+	if !strings.Contains(gotText, "@Alice") || !strings.Contains(gotText, "PR #9") {
+		t.Fatalf("expected resolved @Alice and PR #9 in yanked rich_text message, got %q", gotText)
+	}
+	altText, altLabel := extractMessageAltCopyText(richMsg, m.userByID, m.channelByID, &m.styles)
 	if altText != "https://example.com/pr/9" || altLabel != "link" {
 		t.Fatalf("unexpected alt yank: text=%q label=%q", altText, altLabel)
 	}

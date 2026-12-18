@@ -93,6 +93,9 @@ func applySelectionHighlight(screenLines []string, sel textSelection) []string {
 	x1, y1, x2, y2 := sel.normalized()
 	minX := sel.bounds.x1 + 2
 	maxX := sel.bounds.x2 - 2
+	if minX < 0 {
+		minX = 0
+	}
 	if maxX <= minX {
 		return screenLines
 	}
@@ -133,9 +136,9 @@ func applySelectionHighlight(screenLines []string, sel textSelection) []string {
 }
 
 // extractMessageCopyText produces clean plain text for Vim `y` (yank selected message).
-func extractMessageCopyText(msg store.Message, users map[string]store.User, channels map[string]store.Channel) string {
+func extractMessageCopyText(msg store.Message, users map[string]store.User, channels map[string]store.Channel, styles *themeStyles) string {
 	// Pass a large wrap width so yanked prose keeps its original paragraphs without artificial terminal line breaks.
-	rendered := RenderSlackMessage(msg, users, channels, nil, 10000)
+	rendered := RenderSlackMessage(msg, users, channels, styles, 10000)
 	lines := strings.Split(ansi.Strip(rendered), "\n")
 	for i := range lines {
 		lines[i] = strings.TrimRight(lines[i], " ")
@@ -159,7 +162,7 @@ func extractMessageCopyText(msg store.Message, users map[string]store.User, chan
 }
 
 // extractMessageAltCopyText produces the secondary yank target for `Y` (link, file permalink, or full quote).
-func extractMessageAltCopyText(msg store.Message, users map[string]store.User, channels map[string]store.Channel) (text, label string) {
+func extractMessageAltCopyText(msg store.Message, users map[string]store.User, channels map[string]store.Channel, styles *themeStyles) (text, label string) {
 	if links := ExtractLinks(msg.Text); len(links) > 0 {
 		return links[0], "link"
 	}
@@ -177,7 +180,7 @@ func extractMessageAltCopyText(msg store.Message, users map[string]store.User, c
 			return f.Permalink, "file link"
 		}
 	}
-	body := extractMessageCopyText(msg, users, channels)
+	body := extractMessageCopyText(msg, users, channels, styles)
 	if body == "" {
 		return "", ""
 	}

@@ -523,13 +523,12 @@ func (m *Model) yankTextCmd(text, label string) tea.Cmd {
 	if strings.TrimSpace(text) == "" {
 		return m.setStatus("Nothing to copy")
 	}
-	osc52, err := rex.CopyClipboard(text)
-	status := "📋 Copied " + label
-	if err != nil {
-		// OSC 52 still works in Rex/Ghostty even if pbcopy/xclip isn't present.
-		status = "📋 Copied " + label + " (via terminal clipboard)"
+	osc52 := rex.EncodeOSC52(text)
+	copyLocalCmd := func() tea.Msg {
+		_, _ = rex.CopyClipboard(text)
+		return nil
 	}
-	return tea.Batch(tea.Raw(osc52), m.setStatus(status))
+	return tea.Batch(tea.Raw(osc52), copyLocalCmd, m.setStatus("📋 Copied "+label))
 }
 
 func (m *Model) subscribeDaemonCmd() tea.Cmd {
@@ -1908,12 +1907,12 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 		}
 	case "y":
 		if sel := m.selectedMessage(); sel != nil {
-			text := extractMessageCopyText(*sel, m.userByID, m.channelByID)
+			text := extractMessageCopyText(*sel, m.userByID, m.channelByID, &m.styles)
 			return m, m.yankTextCmd(text, "message")
 		}
 	case "Y":
 		if sel := m.selectedMessage(); sel != nil {
-			text, label := extractMessageAltCopyText(*sel, m.userByID, m.channelByID)
+			text, label := extractMessageAltCopyText(*sel, m.userByID, m.channelByID, &m.styles)
 			return m, m.yankTextCmd(text, label)
 		}
 	case "v":
