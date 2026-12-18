@@ -680,3 +680,49 @@ func TestMutedChannelsHiddenFromSidebarAndUnmutedInSettings(t *testing.T) {
 		t.Fatalf("expected second Esc to close Settings modal")
 	}
 }
+
+func TestSidebarNaturalViewportScroll(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
+	m.unreadsOnly = false
+	recentTS := fmt.Sprintf("%d.000100", time.Now().Add(-1*time.Hour).Unix())
+	for i := 0; i < 30; i++ {
+		m.channels = append(m.channels, store.Channel{
+			TeamID:      "T1",
+			ID:          fmt.Sprintf("C%02d", i),
+			DisplayName: fmt.Sprintf("#chan-%02d", i),
+			Kind:        "channel",
+			LatestTS:    recentTS,
+		})
+	}
+	m.activeChan = &m.channels[0]
+	m.focus = focusSidebar
+	m.rebuildSidebarRows()
+	_ = m.View()
+
+	// Jump to bottom ('G'): viewport should scroll to the bottom.
+	m.Update(tea.KeyPressMsg{Code: 'G', Text: "G"})
+	_ = m.View()
+	bottomScroll := m.sidebarScroll
+	if bottomScroll == 0 {
+		t.Fatalf("expected sidebar to scroll down when jumping to bottom")
+	}
+
+	// Move up 3 items with 'k': cursor must walk up inside the viewport without scrolling!
+	for i := 0; i < 3; i++ {
+		m.Update(tea.KeyPressMsg{Code: 'k', Text: "k"})
+		_ = m.View()
+		if m.sidebarScroll != bottomScroll {
+			t.Fatalf("step %d: expected sidebarScroll to stay anchored at %d while walking up inside viewport, got %d", i+1, bottomScroll, m.sidebarScroll)
+		}
+	}
+
+	// Keep walking up past the top edge of the viewport: sidebarScroll must decrease.
+	for i := 0; i < m.sidebarMaxRows; i++ {
+		m.Update(tea.KeyPressMsg{Code: 'k', Text: "k"})
+		_ = m.View()
+	}
+	if m.sidebarScroll >= bottomScroll {
+		t.Fatalf("expected sidebarScroll to move up once cursor passed top edge (got %d vs %d)", m.sidebarScroll, bottomScroll)
+	}
+}

@@ -296,6 +296,44 @@ func (m *Model) workspaceHeaderName() string {
 	return "Slack"
 }
 
+// keepSidebarCursorInView ensures m.sidebarIdx refers to a selectable row inside
+// [start, start+maxRows-1] (used after direct viewport scrolling such as mouse wheel).
+func (m *Model) keepSidebarCursorInView(start, maxRows int) {
+	if len(m.sidebarRows) == 0 {
+		return
+	}
+	end := start + maxRows
+	if end > len(m.sidebarRows) {
+		end = len(m.sidebarRows)
+	}
+	firstInView, lastInView := -1, -1
+	curRow := -1
+	chanIdx := 0
+	for i, r := range m.sidebarRows {
+		if r.channel == nil {
+			continue
+		}
+		if chanIdx == m.sidebarIdx {
+			curRow = i
+		}
+		if i >= start && i < end {
+			if firstInView < 0 {
+				firstInView = chanIdx
+			}
+			lastInView = chanIdx
+		}
+		chanIdx++
+	}
+	if firstInView < 0 {
+		return
+	}
+	if curRow < start {
+		m.sidebarIdx = firstInView
+	} else if curRow >= end {
+		m.sidebarIdx = lastInView
+	}
+}
+
 func (m *Model) renderSidebar(w, h int) string {
 	innerW := w - 4
 	innerH := h - 2
@@ -377,10 +415,35 @@ func (m *Model) renderSidebar(w, h int) string {
 		if maxRows < 1 {
 			maxRows = 1
 		}
-		start := 0
-		if selRowIdx >= maxRows {
-			start = selRowIdx - maxRows + 1
+		m.sidebarMaxRows = maxRows
+		maxScroll := len(m.sidebarRows) - maxRows
+		if maxScroll < 0 {
+			maxScroll = 0
 		}
+		// Keep the scroll viewport anchored as the cursor walks freely up and down inside it,
+		// only scrolling when the cursor reaches the top or bottom edge (like Vim/Neovim explorers).
+		if m.sidebarScroll > maxScroll {
+			m.sidebarScroll = maxScroll
+		}
+		if m.sidebarScroll < 0 {
+			m.sidebarScroll = 0
+		}
+		if selRowIdx < m.sidebarScroll {
+			m.sidebarScroll = selRowIdx
+			// If a section header sits directly above the newly focused row, include it too.
+			if m.sidebarScroll > 0 && m.sidebarRows[m.sidebarScroll-1].channel == nil {
+				m.sidebarScroll--
+			}
+		} else if selRowIdx >= m.sidebarScroll+maxRows {
+			m.sidebarScroll = selRowIdx - maxRows + 1
+		}
+		if m.sidebarScroll > maxScroll {
+			m.sidebarScroll = maxScroll
+		}
+		if m.sidebarScroll < 0 {
+			m.sidebarScroll = 0
+		}
+		start := m.sidebarScroll
 		end := start + maxRows
 		if end > len(m.sidebarRows) {
 			end = len(m.sidebarRows)

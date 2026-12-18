@@ -245,6 +245,8 @@ type Model struct {
 
 	sidebarRows          []sidebarRow
 	sidebarIdx           int // index into selectable channels in sidebarRows
+	sidebarScroll        int // first visible row index in sidebarRows
+	sidebarMaxRows       int // last rendered viewport row capacity for sidebarRows
 	activeChan           *store.Channel
 	messages             []store.Message
 	msgIdx               int
@@ -1190,11 +1192,24 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 
 	switch {
 	case sw > 0 && mouse.X < sw:
-		next := m.sidebarIdx + delta
-		count := m.selectableSidebarCount()
-		if next >= 0 && next < count {
-			m.sidebarIdx = next
+		maxRows := m.sidebarMaxRows
+		if maxRows < 1 {
+			maxRows = 10
 		}
+		maxScroll := len(m.sidebarRows) - maxRows
+		if maxScroll < 0 {
+			maxScroll = 0
+		}
+		nextScroll := m.sidebarScroll + delta*step
+		if nextScroll < 0 {
+			nextScroll = 0
+		}
+		if nextScroll > maxScroll {
+			nextScroll = maxScroll
+		}
+		m.sidebarScroll = nextScroll
+		// Keep sidebarIdx inside the scrolled viewport so renderSidebar doesn't snap back.
+		m.keepSidebarCursorInView(m.sidebarScroll, maxRows)
 	case m.threadOpen && m.threadRect.contains(mouse.X, mouse.Y):
 		if m.threadMaxScroll <= 0 {
 			return m, nil
