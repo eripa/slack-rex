@@ -362,3 +362,26 @@ func TestSidebarRapidMarkReadAndMuteHidesUnreads(t *testing.T) {
 		t.Fatalf("after second m, unreadChannelCount = %d, want 0", got)
 	}
 }
+
+func TestPopoutChannelEscClosesThread(t *testing.T) {
+	// Popped-out channel (without --thread) must allow Esc to close an opened thread drawer.
+	m := NewModel(Options{SocketPath: "test", Channel: "C1"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m.threadOpen = true
+	m.threadTS = "1700000001.000100"
+	m.focus = focusThread
+
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.threadOpen || m.threadTS != "" || m.focus != focusTimeline {
+		t.Fatalf("Esc failed to close thread in popped-out channel: open=%v ts=%q focus=%v", m.threadOpen, m.threadTS, m.focus)
+	}
+
+	// Popped-out dedicated thread (--channel + --thread) stays pinned on Esc.
+	m2 := NewModel(Options{SocketPath: "test", Channel: "C1", ThreadTS: "1700000001.000100"})
+	m2.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m2.focus = focusThread
+	m2.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if !m2.threadOpen {
+		t.Fatalf("dedicated thread popout should remain open on Esc")
+	}
+}

@@ -1180,7 +1180,7 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 
 	// 4. Thread pane clicks (when open)
 	if m.threadOpen && m.threadRect.contains(mouse.X, mouse.Y) {
-		if m.threadCloseRect.contains(mouse.X, mouse.Y) && !m.popoutMode {
+		if m.threadCloseRect.contains(mouse.X, mouse.Y) && m.opts.ThreadTS == "" {
 			m.threadOpen = false
 			m.threadTS = ""
 			m.threadScroll = -1
@@ -1501,9 +1501,11 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.cycleFocus(-1)
 		return m, nil
 	case "esc":
-		if m.threadOpen && !m.popoutMode {
+		if m.threadOpen && m.opts.ThreadTS == "" {
 			m.threadOpen = false
 			m.threadTS = ""
+			m.threadScroll = -1
+			m.threadManualScroll = false
 			m.setFocus(focusTimeline)
 			m.resizeComposer()
 		}
