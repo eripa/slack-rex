@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/kvkenyon/slack-rex/internal/rex"
+	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/store"
 )
 
@@ -532,5 +533,73 @@ func TestAutoClearStatusYankSelectionAndSettings(t *testing.T) {
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	if m.modal != modalNone {
 		t.Fatalf("expected Esc to close Settings modal")
+	}
+}
+
+func TestSidebarPresenceAppsCollapsibleAndFuzzyFilter(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	m.unreadsOnly = false
+	m.workspaces = []rpc.WorkspaceStatus{{TeamID: "T1", TeamName: "Acme", UserID: "U_ME"}}
+	m.userByID["U_ME"] = store.User{ID: "U_ME", DisplayName: "Me"}
+	m.userByID["U_ON"] = store.User{ID: "U_ON", DisplayName: "Tyler"}
+	m.userByID["U_OFF"] = store.User{ID: "U_OFF", DisplayName: "Ian"}
+	m.userByID["U_BOT"] = store.User{ID: "U_BOT", DisplayName: "Linear", IsBot: true}
+	m.presenceByUser["U_ON"] = "active"
+	m.presenceByUser["U_OFF"] = "away"
+
+	m.channels = []store.Channel{
+		{TeamID: "T1", ID: "C1", DisplayName: "#engineering-internal", Kind: "channel"},
+		{TeamID: "T1", ID: "C2", DisplayName: "#office-move", Kind: "private", IsPrivate: true},
+		{TeamID: "T1", ID: "D_OFF", DisplayName: "@Ian", Kind: "dm", DMUserID: "U_OFF"},
+		{TeamID: "T1", ID: "D_ON", DisplayName: "@Tyler", Kind: "dm", DMUserID: "U_ON"},
+		{TeamID: "T1", ID: "D_BOT", DisplayName: "@Linear", Kind: "dm", DMUserID: "U_BOT"},
+		{TeamID: "T1", ID: "G1", DisplayName: "Josh, Tyler", Kind: "mpim"},
+	}
+	m.activeChan = &m.channels[0]
+	m.focus = focusSidebar
+	m.rebuildSidebarRows()
+
+	v := m.View()
+	plain := ansi.Strip(v.Content)
+	if !strings.Contains(plain, "Acme") || !strings.Contains(plain, "APPS") || !strings.Contains(plain, "DIRECT MESSAGES") {
+		t.Fatalf("expected organized workspace header, DIRECT MESSAGES, and APPS sections:\n%s", plain)
+	}
+	if !strings.Contains(plain, "● Tyler") || !strings.Contains(plain, "○ Ian") {
+		t.Fatalf("expected online (●) and away (○) presence dots:\n%s", plain)
+	}
+	if !strings.Contains(plain, "● 1") {
+		t.Fatalf("expected online count in DIRECT MESSAGES header:\n%s", plain)
+	}
+	// Online Tyler must appear before away Ian.
+	if strings.Index(plain, "● Tyler") > strings.Index(plain, "○ Ian") {
+		t.Fatalf("expected online user Tyler sorted ahead of away user Ian")
+	}
+
+	// Collapsing CHANNELS section hides its items and shows collapsed count.
+	m.toggleSidebarSection("CHANNELS")
+	plainCollapsed := ansi.Strip(m.View().Content)
+	if !strings.Contains(plainCollapsed, "▸ CHANNELS (2)") {
+		t.Fatalf("expected collapsed CHANNELS (2) header:\n%s", plainCollapsed)
+	}
+	m.toggleSidebarSection("CHANNELS")
+
+	// Neovim-style live sidebar filter ('/' in sidebar -> fuzzy match 'engi' -> #engineering-internal).
+	m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	if !m.sidebarFiltering {
+		t.Fatalf("expected '/' in sidebar to activate live sidebar filter")
+	}
+	for _, r := range "engi" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	if got := m.selectableSidebarCount(); got != 1 {
+		t.Fatalf("expected 1 filtered match for 'engi', got %d", got)
+	}
+	if sel := m.selectedSidebarChannel(); sel == nil || sel.ID != "C1" {
+		t.Fatalf("expected filtered channel C1, got %+v", sel)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.sidebarFiltering || m.sidebarFilter.Value() != "" {
+		t.Fatalf("expected Esc to exit and clear sidebar filter")
 	}
 }

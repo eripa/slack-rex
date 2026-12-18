@@ -50,6 +50,7 @@ type Daemon struct {
 	workspaces    map[string]*workspaceRuntime
 	markQueue     map[string]*pendingMark
 	missingUsers  map[string]time.Time
+	presence      map[string]string // teamID+"/"+userID -> "active" | "away"
 	latestVersion string
 	updateURL     string
 	stopFn        context.CancelFunc
@@ -65,6 +66,7 @@ func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.
 		workspaces:   make(map[string]*workspaceRuntime),
 		markQueue:    make(map[string]*pendingMark),
 		missingUsers: make(map[string]time.Time),
+		presence:     make(map[string]string),
 	}
 	d.rpcServer = rpc.NewServer(paths.SocketPath, d.handleRPC)
 	return d
@@ -281,6 +283,22 @@ func (d *Daemon) syncWorkspace(ctx context.Context, rt *workspaceRuntime) {
 		d.hydrateMissingUsers(ctx, rt.creds.TeamID, dmUserIDs)
 	}
 
+	// Mark self active and subscribe to real-time WebSocket presence for DM partners & workspace users.
+	if rt.creds.UserID != "" {
+		d.mu.Lock()
+		d.presence[rt.creds.TeamID+"/"+rt.creds.UserID] = "active"
+		d.mu.Unlock()
+	}
+	subIDs := append([]string(nil), dmUserIDs...)
+	if cachedUsers, uerr := d.store.ListUsers(rt.creds.TeamID); uerr == nil {
+		for _, u := range cachedUsers {
+			if !u.IsBot && !u.Deleted {
+				subIDs = append(subIDs, u.ID)
+			}
+		}
+	}
+	rt.stream.SubscribePresence(subIDs)
+
 	// Hydrate custom workspace emojis & aliases.
 	if emojis, err := rt.client.ListEmojis(ctx); err == nil && len(emojis) > 0 {
 		_ = d.store.UpsertEmojis(emojis)
@@ -436,6 +454,24 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 			ChannelID: ev.ChannelID,
 			UserID:    ev.UserID,
 		})
+
+	case "presence_change":
+		changed := false
+		d.mu.Lock()
+		for _, uid := range ev.Users {
+			key := ev.TeamID + "/" + uid
+			if d.presence[key] != ev.Presence {
+				d.presence[key] = ev.Presence
+				changed = true
+			}
+		}
+		d.mu.Unlock()
+		if changed {
+			d.rpcServer.Broadcast(rpc.Event{
+				Type:   "presence_changed",
+				TeamID: ev.TeamID,
+			})
+		}
 	}
 }
 
@@ -717,6 +753,24 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		var p rpc.UsersParams
 		_ = json.Unmarshal(raw, &p)
 		return d.store.ListEmojis(p.TeamID)
+
+	case "presence":
+		var p rpc.UsersParams
+		_ = json.Unmarshal(raw, &p)
+		d.mu.RLock()
+		out := make(map[string]string, len(d.presence))
+		for k, v := range d.presence {
+			teamID, uid, ok := strings.Cut(k, "/")
+			if !ok {
+				continue
+			}
+			if p.TeamID != "" && teamID != p.TeamID {
+				continue
+			}
+			out[uid] = v
+		}
+		d.mu.RUnlock()
+		return out, nil
 
 	case "messages":
 		var p rpc.MessagesParams

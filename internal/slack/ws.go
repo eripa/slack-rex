@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,10 +19,12 @@ import (
 // StreamEvent represents a normalized real-time Slack event delivered by the WebSocket.
 type StreamEvent struct {
 	TeamID    string         `json:"team_id"`
-	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction_added | reaction_removed | marked | typing | connected | auth_error
+	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction_added | reaction_removed | marked | typing | presence_change | connected | auth_error
 	ChannelID string         `json:"channel_id,omitempty"`
 	TS        string         `json:"ts,omitempty"`
 	UserID    string         `json:"user_id,omitempty"`
+	Users     []string       `json:"users,omitempty"`
+	Presence  string         `json:"presence,omitempty"`
 	Emoji     string         `json:"emoji,omitempty"`
 	Message   *store.Message `json:"message,omitempty"`
 	Error     string         `json:"error,omitempty"`
@@ -32,6 +36,10 @@ type Stream struct {
 	onEv   func(StreamEvent)
 	onSync func(context.Context)
 	pingID atomic.Int64
+
+	writeMu     sync.Mutex
+	conn        *websocket.Conn
+	presenceIDs []string
 }
 
 // NewStream creates a real-time Slack stream handler for a workspace.
@@ -99,7 +107,23 @@ func (s *Stream) connectOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ws dial: %w", err)
 	}
-	defer conn.Close()
+	s.writeMu.Lock()
+	s.conn = conn
+	savedIDs := append([]string(nil), s.presenceIDs...)
+	s.writeMu.Unlock()
+	defer func() {
+		s.writeMu.Lock()
+		if s.conn == conn {
+			s.conn = nil
+		}
+		s.writeMu.Unlock()
+		_ = conn.Close()
+	}()
+
+	// Re-subscribe to presence updates on reconnect if we already have user IDs.
+	if len(savedIDs) > 0 {
+		go s.sendPresenceFrames(savedIDs)
+	}
 
 	// Close the socket promptly when context is cancelled.
 	go func() {
@@ -120,8 +144,7 @@ func (s *Stream) connectOnce(ctx context.Context) error {
 				return
 			case <-ticker.C:
 				id := s.pingID.Add(1)
-				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if err := conn.WriteJSON(map[string]any{"id": id, "type": "ping", "time": time.Now().Unix()}); err != nil {
+				if err := s.writeJSON(map[string]any{"id": id, "type": "ping", "time": time.Now().Unix()}); err != nil {
 					_ = conn.Close()
 					return
 				}
@@ -140,6 +163,52 @@ func (s *Stream) connectOnce(ctx context.Context) error {
 	}
 }
 
+func (s *Stream) writeJSON(v any) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.conn == nil {
+		return errors.New("websocket not connected")
+	}
+	_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return s.conn.WriteJSON(v)
+}
+
+// SubscribePresence registers a set of user IDs for real-time presence_change events
+// and requests their initial presence state via Slack's WebSocket presence protocol.
+func (s *Stream) SubscribePresence(userIDs []string) {
+	seen := make(map[string]bool, len(userIDs))
+	cleaned := make([]string, 0, len(userIDs))
+	for _, id := range userIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		if !strings.HasPrefix(id, "U") && !strings.HasPrefix(id, "W") {
+			continue
+		}
+		seen[id] = true
+		cleaned = append(cleaned, id)
+		if len(cleaned) >= 500 {
+			break
+		}
+	}
+	if len(cleaned) == 0 {
+		return
+	}
+	s.writeMu.Lock()
+	s.presenceIDs = cleaned
+	s.writeMu.Unlock()
+	s.sendPresenceFrames(cleaned)
+}
+
+func (s *Stream) sendPresenceFrames(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	_ = s.writeJSON(map[string]any{"type": "presence_sub", "ids": ids})
+	_ = s.writeJSON(map[string]any{"type": "presence_query", "ids": ids})
+}
+
 func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 	var envelope struct {
 		Type        string          `json:"type"`
@@ -148,6 +217,8 @@ func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 		TS          string          `json:"ts"`
 		ThreadTS    string          `json:"thread_ts"`
 		User        string          `json:"user"`
+		Users       []string        `json:"users"`
+		Presence    string          `json:"presence"`
 		BotID       string          `json:"bot_id"`
 		Username    string          `json:"username"`
 		UserProfile *rawUserProfile `json:"user_profile"`
@@ -277,6 +348,21 @@ func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 			ChannelID: envelope.Channel,
 			UserID:    envelope.User,
 		})
+
+	case "presence_change":
+		ids := make([]string, 0, len(envelope.Users)+1)
+		ids = append(ids, envelope.Users...)
+		if envelope.User != "" {
+			ids = append(ids, envelope.User)
+		}
+		if len(ids) > 0 && envelope.Presence != "" {
+			s.emit(StreamEvent{
+				TeamID:   teamID,
+				Type:     "presence_change",
+				Users:    ids,
+				Presence: envelope.Presence,
+			})
+		}
 	}
 }
 

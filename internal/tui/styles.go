@@ -25,6 +25,9 @@ type themeStyles struct {
 	itemMention    lipgloss.Style
 	itemMuted      lipgloss.Style
 	itemNormal     lipgloss.Style
+	presenceOnline lipgloss.Style
+	presenceAway   lipgloss.Style
+	appIcon        lipgloss.Style
 	badgeMention   lipgloss.Style
 	badgeUnread    lipgloss.Style
 	badgeDraft     lipgloss.Style
@@ -99,6 +102,9 @@ func defaultStyles() themeStyles {
 		itemMention:    lipgloss.NewStyle().Foreground(red).Bold(true),
 		itemMuted:      lipgloss.NewStyle().Foreground(muted),
 		itemNormal:     lipgloss.NewStyle(),
+		presenceOnline: lipgloss.NewStyle().Foreground(green).Bold(true),
+		presenceAway:   lipgloss.NewStyle().Foreground(muted),
+		appIcon:        lipgloss.NewStyle().Foreground(cyan),
 		badgeMention:   lipgloss.NewStyle().Foreground(red).Bold(true),
 		badgeUnread:    lipgloss.NewStyle().Foreground(yellow).Bold(true),
 		badgeDraft:     lipgloss.NewStyle().Foreground(magenta).Bold(true),
