@@ -124,6 +124,7 @@ jobs:
             rm -rf "$STAGE"
           done
           (cd dist && sha256sum *.tar.gz > checksums.txt)
+          sh scripts/gen-formula.sh "$TAG" dist/checksums.txt dist/slack-rex.rb
 
       - name: Push release tag
         if: steps.ver.outputs.skip != 'true' && steps.ver.outputs.create_tag == 'true'

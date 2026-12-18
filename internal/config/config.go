@@ -10,17 +10,18 @@ import (
 
 // Config holds non-secret user configuration persisted on disk.
 type Config struct {
-	DefaultTeamID      string   `json:"default_team_id,omitempty"`
-	NotifyDMs          bool     `json:"notify_dms"`
-	NotifyMentions     bool     `json:"notify_mentions"`
-	NotifyThreads      bool     `json:"notify_threads"`
-	MutedChannels      []string `json:"muted_channels,omitempty"`
-	MarkReadDebounceS  int      `json:"mark_read_debounce_s"`
-	AutoUpdate         bool     `json:"auto_update,omitempty"`
-	CopyOnSelect       bool     `json:"copy_on_select"`
-	UnreadsOnly        bool     `json:"unreads_only"`
-	CloudSyncDir       string   `json:"cloud_sync_dir,omitempty"`
-	CloudSyncIntervalM int      `json:"cloud_sync_interval_m,omitempty"`
+	DefaultTeamID        string   `json:"default_team_id,omitempty"`
+	DesktopNotifications bool     `json:"desktop_notifications"`
+	NotifyDMs            bool     `json:"notify_dms"`
+	NotifyMentions       bool     `json:"notify_mentions"`
+	NotifyThreads        bool     `json:"notify_threads"`
+	MutedChannels        []string `json:"muted_channels,omitempty"`
+	MarkReadDebounceS    int      `json:"mark_read_debounce_s"`
+	AutoUpdate           bool     `json:"auto_update,omitempty"`
+	CopyOnSelect         bool     `json:"copy_on_select"`
+	UnreadsOnly          bool     `json:"unreads_only"`
+	CloudSyncDir         string   `json:"cloud_sync_dir,omitempty"`
+	CloudSyncIntervalM   int      `json:"cloud_sync_interval_m,omitempty"`
 }
 
 // DetectICloudDir returns the default iCloud Drive sync folder for slack-rex on macOS, if iCloud Drive is present.
@@ -60,13 +61,14 @@ func DetectGoogleDriveDir() (string, bool) {
 // DefaultConfig returns sensible defaults tuned for low-noise Rex notifications.
 func DefaultConfig() Config {
 	return Config{
-		NotifyDMs:          true,
-		NotifyMentions:     true,
-		NotifyThreads:      true,
-		MarkReadDebounceS:  3,
-		CopyOnSelect:       true,
-		UnreadsOnly:        true,
-		CloudSyncIntervalM: 15,
+		DesktopNotifications: true,
+		NotifyDMs:            true,
+		NotifyMentions:       true,
+		NotifyThreads:        true,
+		MarkReadDebounceS:    3,
+		CopyOnSelect:         true,
+		UnreadsOnly:          true,
+		CloudSyncIntervalM:   15,
 	}
 }
 

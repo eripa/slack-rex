@@ -22,6 +22,7 @@ import (
 	"github.com/kvkenyon/slack-rex/internal/service"
 	"github.com/kvkenyon/slack-rex/internal/store"
 	"github.com/kvkenyon/slack-rex/internal/updater"
+	"github.com/kvkenyon/slack-rex/internal/version"
 )
 
 // Options configures how the TUI starts (full workspace vs. focused pop-out tab/float).
@@ -325,30 +326,39 @@ type Model struct {
 	emojiIdx       int
 	emojiForInsert bool // true: insert into composer; false: react to selected message
 
-	statusLine        string
-	statusSeq         uint64
-	errLine           string
-	errSeq            uint64
-	typingNotice      string
-	typingChanID      string
-	typingUserID      string
-	typingSeq         uint64
-	latestVersion     string
-	updateURL         string
-	cfg               config.Config
-	cfgLoaded         bool
-	svcInfo           service.Info
-	settingsIdx       int
-	settingsMutedView bool
-	settingsMutedIdx  int
-	sel               textSelection
-	lastScreenLines   []string
-	previewName       string
-	previewPath       string
-	previewImg        image.Image
-	previewCols       int
-	previewRows       int
-	frameImages       []tea.Image
+	statusLine         string
+	statusSeq          uint64
+	errLine            string
+	errSeq             uint64
+	typingNotice       string
+	typingChanID       string
+	typingUserID       string
+	typingSeq          uint64
+	daemonVersion      string
+	latestVersion      string
+	updateURL          string
+	acActive           bool
+	acTrigger          byte
+	acStart            int
+	acItems            []acCandidate
+	acIdx              int
+	acDismissedAt      int
+	acDismissedTrigger byte
+	composerWireMap    map[string]string
+	cfg                config.Config
+	cfgLoaded          bool
+	svcInfo            service.Info
+	settingsIdx        int
+	settingsMutedView  bool
+	settingsMutedIdx   int
+	sel                textSelection
+	lastScreenLines    []string
+	previewName        string
+	previewPath        string
+	previewImg         image.Image
+	previewCols        int
+	previewRows        int
+	frameImages        []tea.Image
 
 	// Exact screen hit-boxes recorded during View() for click accuracy.
 	sidebarSettingsRect clickRect
@@ -432,6 +442,8 @@ func NewModel(opts Options) *Model {
 		draftsByKey:        make(map[string]store.Draft),
 		collapsedSections:  map[string]bool{"OLDER": true},
 		sidebarFilter:      sf,
+		acDismissedAt:      -1,
+		composerWireMap:    make(map[string]string),
 		inlineImages:       make(map[string]*inlineImageState),
 		avatars:            make(map[string]*avatarState),
 		emojiImgLoading:    make(map[string]bool),
@@ -1028,6 +1040,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.errLine = ""
 		m.workspaces = msg.status.Workspaces
+		m.daemonVersion = msg.status.Version
 		m.latestVersion = msg.status.LatestVersion
 		m.updateURL = msg.status.UpdateURL
 		if msg.hasCfg {
@@ -1818,8 +1831,10 @@ func (m *Model) setFocus(f focusArea) {
 	m.focus = f
 	if f == focusComposer {
 		m.composer.Focus()
+		m.updateComposerAutocomplete()
 	} else {
 		m.composer.Blur()
+		m.clearComposerAutocomplete()
 	}
 }
 
@@ -1927,21 +1942,50 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.focus == focusComposer {
+		if m.acActive && len(m.acItems) > 0 {
+			switch key {
+			case "esc":
+				m.acDismissedAt = m.acStart
+				m.acDismissedTrigger = m.acTrigger
+				m.clearComposerAutocomplete()
+				return m, nil
+			case "down", "ctrl+n":
+				m.acIdx = (m.acIdx + 1) % len(m.acItems)
+				return m, nil
+			case "up", "ctrl+p":
+				m.acIdx--
+				if m.acIdx < 0 {
+					m.acIdx = len(m.acItems) - 1
+				}
+				return m, nil
+			case "tab", "enter":
+				m.acceptComposerAutocomplete()
+				return m, nil
+			}
+		}
 		switch key {
 		case "esc":
 			m.editingTS = ""
 			m.pendingFiles = nil
+			m.clearComposerAutocomplete()
 			m.setFocus(focusTimeline)
 			return m, nil
 		case "ctrl+o", "alt+e":
+			m.clearComposerAutocomplete()
 			m.emojiForInsert = true
 			m.emojiIdx = 0
 			m.openModal(modalReact, "Filter emojis or use arrows to browse…")
 			return m, m.queuePickerCustomEmojisCmd()
 		case "tab":
-			m.autocompleteComposer()
+			m.acDismissedAt = -1
+			m.acDismissedTrigger = 0
+			m.updateComposerAutocomplete()
+			if m.acActive && len(m.acItems) > 0 {
+				m.acceptComposerAutocomplete()
+			}
 			return m, nil
 		case "alt+enter", "ctrl+j":
+			m.clearComposerAutocomplete()
 			var cmd tea.Cmd
 			m.composer, cmd = m.composer.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 			return m, cmd
@@ -1953,8 +1997,11 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if files := DetectDroppedFiles(m.composer.Value()); len(files) > 0 {
 			m.pendingFiles = append(m.pendingFiles, files...)
 			m.composer.SetValue("")
+			m.clearComposerAutocomplete()
 			m.statusLine = fmt.Sprintf("📎 Attached %d file(s) — press Enter to upload (Esc cancels)", len(m.pendingFiles))
+			return m, cmd
 		}
+		m.updateComposerAutocomplete()
 		return m, cmd
 	}
 
@@ -2385,7 +2432,9 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 	if m.activeChan == nil {
 		return m, nil
 	}
-	text := strings.TrimSpace(m.composer.Value())
+	text := m.expandComposerWireTokens(strings.TrimSpace(m.composer.Value()))
+	m.composerWireMap = make(map[string]string)
+	m.clearComposerAutocomplete()
 	ch := *m.activeChan
 	tts := ""
 	if m.threadOpen {
@@ -2451,49 +2500,6 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 			ThreadTS: tts,
 		}, nil)
 		return actionResultMsg{status: "Sent to " + ch.DisplayName, err: err, reload: true, reInbox: true}
-	}
-}
-
-func (m *Model) autocompleteComposer() {
-	val := m.composer.Value()
-	if val == "" {
-		return
-	}
-	lastSpace := strings.LastIndexAny(val, " \t\n")
-	word := val[lastSpace+1:]
-	if len(word) < 2 {
-		return
-	}
-	prefix := val[:lastSpace+1]
-	switch word[0] {
-	case '@':
-		q := strings.ToLower(word[1:])
-		for _, u := range m.userByID {
-			if strings.HasPrefix(strings.ToLower(u.Name), q) || strings.HasPrefix(strings.ToLower(u.DisplayName), q) {
-				m.composer.SetValue(prefix + "<@" + u.ID + "> ")
-				return
-			}
-		}
-	case '#':
-		q := strings.ToLower(word[1:])
-		for _, c := range m.channels {
-			if strings.HasPrefix(strings.ToLower(c.Name), q) {
-				m.composer.SetValue(prefix + "<#" + c.ID + "|" + c.Name + "> ")
-				return
-			}
-		}
-	case ':':
-		q := strings.ToLower(word[1:])
-		hits := FilterEmojis(m.emojiCatalog, q, 1)
-		if len(hits) > 0 {
-			e := hits[0]
-			if !e.IsCustom {
-				m.composer.SetValue(prefix + e.Glyph + " ")
-			} else {
-				m.composer.SetValue(prefix + ":" + e.Name + ": ")
-			}
-			return
-		}
 	}
 }
 
@@ -3721,8 +3727,8 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 		banner = m.styles.draftBanner.Render("📎 "+strings.Join(names, ", ")+" — Enter sends · Esc cancels") + "\n"
 	} else if m.editingTS != "" {
 		banner = m.styles.draftBanner.Render("✏️ Editing message — Enter saves · Esc cancels") + "\n"
-	} else if hint := m.composerEmojiHint(); hint != "" {
-		banner = m.styles.subtle.Render(ansi.Truncate(hint, innerW, "…")) + "\n"
+	} else if !m.acActive && m.composerEmojiHint() != "" {
+		banner = m.styles.subtle.Render(ansi.Truncate(m.composerEmojiHint(), innerW, "…")) + "\n"
 	} else if m.activeChan != nil {
 		tts := ""
 		if m.threadOpen {
@@ -3777,7 +3783,13 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 	if isFocused {
 		box = m.styles.composerActive
 	}
-	return box.Width(w).MaxWidth(w).Render(banner + m.composer.View() + "\n" + toolbar)
+	compStr := box.Width(w).MaxWidth(w).Render(banner + m.composer.View() + "\n" + toolbar)
+	if isFocused && m.acActive && len(m.acItems) > 0 {
+		if popup := m.renderAutocompletePopup(w); popup != "" {
+			return popup + "\n" + compStr
+		}
+	}
+	return compStr
 }
 
 func (m *Model) composerEmojiHint() string {
@@ -3822,8 +3834,12 @@ func (m *Model) renderModal() string {
 
 	switch m.modal {
 	case modalHelp:
+		verLine := fmt.Sprintf("slack-rex %s", version.Version)
+		if m.daemonVersion != "" && m.daemonVersion != version.Version {
+			verLine += fmt.Sprintf(" (daemon %s)", m.daemonVersion)
+		}
 		content = strings.Join([]string{
-			m.styles.header.Render("slack-rex Keybindings & Mouse"),
+			m.styles.header.Render("slack-rex Keybindings & Mouse") + "  " + m.styles.subtle.Render(verLine),
 			"",
 			"  Mouse          Click sidebar tabs/channels, messages (2x click = thread), composer, emojis",
 			"  u              Toggle sidebar: Unreads Only ↔ All Channels & DMs",

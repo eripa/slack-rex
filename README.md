@@ -23,7 +23,7 @@ Most terminal Slack clients require workspace admin approval for a custom OAuth 
 - **Game-Loop Framebuffer (Bubble Tea v2 + Ultraviolet)** — Double-buffered 2D cell grid with cell-level diffing, **DEC Mode 2026 Synchronized Output**, and cached message-list rendering. Zero tearing, zero flicker, silky 1-line macOS trackpad momentum scrolling.
 - **Works in Any Terminal (No Rex Required)** — Runs standalone on macOS & Linux in **Ghostty, Kitty, WezTerm, iTerm2, Alacritty, Terminal.app, tmux, and Zellij**. Inline images & sender avatars render via Kitty Graphics Protocol where supported and automatically fall back to crisp colored half-blocks (`▀`) everywhere else. Pop-out tabs (`p`) and floating panes (`f`) adapt natively to **tmux**, **Zellij**, **Kitty**, **WezTerm**, and **Rex**.
 - **Sender Avatars, Inline Images & Custom Workspace Emojis** — Renders user & bot/app profile icons, photos, screenshots, and custom emojis inline with automatic viewport clipping, fullscreen zoom (`v`), drag-and-drop file upload, and `Ctrl+V` clipboard screenshot paste (macOS & Linux Wayland/X11).
-- **Vim Ergonomics + Full Mouse Support** — Unreads-first sidebar (`u` toggles All), mouse click & wheel scroll, **drag-to-select copy-on-release** + Vim yank (`y`/`Y` via OSC 52 + clipboard), Back/Forward history (`b`/`B`), interactive **Settings screen** (`,` / `S`), and safe **iCloud Drive / Google Drive** SQLite snapshot sync (`slack-rex cloud`).
+- **Vim Ergonomics + Full Mouse Support** — Unified agnostic **Unreads feed** (channels, DMs & unread threads together), live online presence (`●`/`○`), on-demand `/` fuzzy sidebar filter, inline `@user` / `#channel` / `:emoji:` autocomplete, native macOS/Linux desktop notifications, **drag-to-select copy** + Vim yank (`y`/`Y`), Back/Forward history (`b`/`B`), interactive **Settings screen** (`,` / `S`), and safe **iCloud Drive / Google Drive** SQLite snapshot sync (`slack-rex cloud`).
 - **Optional Rex Superpowers** — When running inside Rex, automatically enables live unread/mention session pills (**OSC 7501**), session auto-resume (**OSC 7577**), and global Command Palette triage/reply (`Alt+Cmd+L` / `Alt+Cmd+S`).
 - **Built for AI Coding Agents** — Persistent local daemon with a pure-Go **SQLite WAL + FTS5** cache and Unix-socket RPC (`<10ms` CLI queries). Claude Code, Codex, or Antigravity can summarize your inbox (`slack-rex digest --json`) and stage drafts (`slack-rex draft set --source agent`) that show up in the TUI for one-keypress human approval — agents never send messages behind your back.
 
@@ -33,16 +33,20 @@ Most terminal Slack clients require workspace admin approval for a custom OAuth 
 
 ### 1. Install
 
+**One-line installer (macOS & Linux, SHA-256 verified):**
 ```sh
-go install github.com/kvkenyon/slack-rex/cmd/slack-rex@latest
+curl -fsSL https://raw.githubusercontent.com/kvkenyon/slack-rex/main/install.sh | sh
 ```
 
-Or build from source:
-
+**Homebrew (macOS & Linux):**
 ```sh
-git clone https://github.com/kvkenyon/slack-rex.git
-cd slack-rex
-go build -o /usr/local/bin/slack-rex ./cmd/slack-rex
+brew tap kvkenyon/slack-rex https://github.com/kvkenyon/slack-rex
+brew install slack-rex
+```
+
+**Or with Go:**
+```sh
+go install github.com/kvkenyon/slack-rex/cmd/slack-rex@latest
 ```
 
 ### 2. Authenticate (Zero Admin Approval)
@@ -119,8 +123,8 @@ Open TUI sessions automatically reconnect when the daemon restarts (press `U` in
 | `j` / `k` / `h` / `l` | Navigate messages & panes (`g` top, `G` bottom, `h`/`l` between sidebar, timeline & thread) |
 | `b` / `B` (`Alt+←`/`→`) | Navigate **Back** / **Forward** across channel & search history |
 | `y` / `Y` | **Yank (copy)** message text (`y`) or link/quote (`Y`) via OSC 52 + clipboard |
-| `i` / `a` | Focus message composer (`Enter` send, `Alt+Enter` newline, `Esc` cancel) |
-| `Tab` | Autocomplete `@user`, `#channel`, `:emoji:` in composer (or cycle panes) |
+| `i` / `a` | Focus message composer (`Enter` send, `Alt+Enter` newline, `Esc` cancel, inline `@`/`#`/`:` autocomplete) |
+| `Tab` / `↑` / `↓` | Navigate & insert inline `@user`, `#channel`, `:emoji:` autocomplete suggestions |
 | `Ctrl+E` | Compose long message in `$EDITOR` |
 | `t` / `Enter` | Open thread drawer for selected message (`Esc` closes) |
 | `+` / `Alt+E` | Visual emoji picker (standard Unicode + custom workspace emojis!) |
