@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,8 @@ import (
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/slack"
 	"github.com/kvkenyon/slack-rex/internal/store"
+	"github.com/kvkenyon/slack-rex/internal/updater"
+	"github.com/kvkenyon/slack-rex/internal/version"
 )
 
 type workspaceRuntime struct {
@@ -43,20 +46,25 @@ type Daemon struct {
 	store     *store.Store
 	rpcServer *rpc.Server
 
-	mu         sync.RWMutex
-	workspaces map[string]*workspaceRuntime
-	markQueue  map[string]*pendingMark
+	mu            sync.RWMutex
+	workspaces    map[string]*workspaceRuntime
+	markQueue     map[string]*pendingMark
+	missingUsers  map[string]time.Time
+	latestVersion string
+	updateURL     string
+	stopFn        context.CancelFunc
 }
 
 // New constructs a Daemon ready to Run.
 func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.Store) *Daemon {
 	d := &Daemon{
-		paths:      paths,
-		cfg:        cfg,
-		authStore:  authStore,
-		store:      st,
-		workspaces: make(map[string]*workspaceRuntime),
-		markQueue:  make(map[string]*pendingMark),
+		paths:        paths,
+		cfg:          cfg,
+		authStore:    authStore,
+		store:        st,
+		workspaces:   make(map[string]*workspaceRuntime),
+		markQueue:    make(map[string]*pendingMark),
+		missingUsers: make(map[string]time.Time),
 	}
 	d.rpcServer = rpc.NewServer(paths.SocketPath, d.handleRPC)
 	return d
@@ -64,6 +72,12 @@ func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.
 
 // Run starts all configured Slack workspace streams and serves the Unix socket RPC until ctx cancels.
 func (d *Daemon) Run(ctx context.Context) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d.mu.Lock()
+	d.stopFn = cancel
+	d.mu.Unlock()
+
 	if err := d.paths.EnsureDirs(); err != nil {
 		return err
 	}
@@ -75,7 +89,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		log.Printf("daemon: warning reading credentials: %v", err)
 	}
 	for _, creds := range credsList {
-		d.startWorkspace(ctx, creds)
+		d.startWorkspace(runCtx, creds)
 	}
 
 	// Periodic lightweight count reconciliation every 3 minutes in case a WS frame was missed.
@@ -84,16 +98,109 @@ func (d *Daemon) Run(ctx context.Context) error {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				d.syncAllCounts(ctx)
+				d.syncAllCounts(runCtx)
 			}
 		}
 	}()
 
-	log.Printf("slack-rex daemon listening on %s (%d workspace(s))", d.paths.SocketPath, len(credsList))
-	return d.rpcServer.Serve(ctx)
+	// Periodic GitHub release check (for live update notifications & optional auto-update).
+	if os.Getenv("SLACK_REX_NO_UPDATE_CHECK") == "" && !version.IsDev() {
+		go d.runUpdateChecker(runCtx)
+	}
+
+	// Optional cloud snapshot sync (iCloud Drive, Google Drive, Dropbox, or custom folder).
+	if d.cfg.CloudSyncDir != "" {
+		snapPath := filepath.Join(d.cfg.CloudSyncDir, "cache-snapshot.db")
+		if stats, err := d.store.ImportSnapshot(snapPath); err == nil {
+			if stats.Messages > 0 || stats.Drafts > 0 {
+				log.Printf("daemon: merged cloud snapshot (%d msgs, %d drafts) from %s", stats.Messages, stats.Drafts, snapPath)
+			}
+		}
+		interval := time.Duration(d.cfg.CloudSyncIntervalM) * time.Minute
+		if interval < time.Minute {
+			interval = 15 * time.Minute
+		}
+		go func() {
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					_ = d.store.SnapshotTo(snapPath)
+					return
+				case <-ticker.C:
+					if err := d.store.SnapshotTo(snapPath); err != nil {
+						log.Printf("daemon: cloud snapshot failed: %v", err)
+					}
+				}
+			}
+		}()
+	}
+
+	log.Printf("slack-rex daemon %s listening on %s (%d workspace(s))", version.Version, d.paths.SocketPath, len(credsList))
+	return d.rpcServer.Serve(runCtx)
+}
+
+func (d *Daemon) runUpdateChecker(ctx context.Context) {
+	checkOnce := func() {
+		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		rel, err := updater.CheckLatest(cctx, updater.Options{})
+		if err != nil {
+			return
+		}
+		if !version.IsNewer(rel.TagName, version.Version) {
+			return
+		}
+		d.mu.Lock()
+		changed := d.latestVersion != rel.TagName
+		d.latestVersion = rel.TagName
+		d.updateURL = rel.HTMLURL
+		autoUpdate := d.cfg.AutoUpdate
+		stopFn := d.stopFn
+		d.mu.Unlock()
+
+		if changed {
+			log.Printf("daemon: new release %s available (%s)", rel.TagName, rel.HTMLURL)
+			d.rpcServer.Broadcast(rpc.Event{Type: "update_available"})
+		}
+		if autoUpdate {
+			uctx, ucancel := context.WithTimeout(ctx, 60*time.Second)
+			defer ucancel()
+			res, err := updater.Apply(uctx, updater.Options{})
+			if err != nil {
+				log.Printf("daemon: auto-update to %s failed: %v", rel.TagName, err)
+				return
+			}
+			if res.Updated {
+				log.Printf("daemon: auto-updated binary to %s (%s); exiting so supervisor restarts daemon", res.LatestVersion, res.BinaryPath)
+				if stopFn != nil {
+					stopFn()
+				}
+			}
+		}
+	}
+
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(20 * time.Second):
+		checkOnce()
+	}
+
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			checkOnce()
+		}
+	}
 }
 
 func (d *Daemon) startWorkspace(ctx context.Context, creds auth.WorkspaceCredentials) {
@@ -143,12 +250,35 @@ func (d *Daemon) syncWorkspace(ctx context.Context, rt *workspaceRuntime) {
 		_ = d.store.UpsertWorkspace(boot.Workspace)
 	}
 	if len(boot.Channels) > 0 {
+		// Merge any locally muted channels from config.json so mutes never vanish across restarts.
+		d.mu.RLock()
+		localMuted := make(map[string]bool, len(d.cfg.MutedChannels))
+		for _, id := range d.cfg.MutedChannels {
+			localMuted[id] = true
+		}
+		d.mu.RUnlock()
+		for i := range boot.Channels {
+			if localMuted[boot.Channels[i].ID] {
+				boot.Channels[i].IsMuted = true
+			}
+		}
 		_ = d.store.UpsertChannels(boot.Channels)
 	}
 
 	// Hydrate user directory (for DM display names and @mentions).
 	if users, err := rt.client.ListUsers(ctx); err == nil && len(users) > 0 {
 		_ = d.store.UpsertUsers(users)
+	}
+
+	// Hydrate external Slack Connect DM partners not included in users.list.
+	var dmUserIDs []string
+	for _, ch := range boot.Channels {
+		if ch.DMUserID != "" {
+			dmUserIDs = append(dmUserIDs, ch.DMUserID)
+		}
+	}
+	if len(dmUserIDs) > 0 {
+		d.hydrateMissingUsers(ctx, rt.creds.TeamID, dmUserIDs)
 	}
 
 	// Hydrate custom workspace emojis & aliases.
@@ -238,6 +368,16 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 			return
 		}
 		_ = d.store.UpsertMessage(*ev.Message)
+		if ids := collectUserIDsFromMessages([]store.Message{*ev.Message}); len(ids) > 0 {
+			teamID, chID, msgTS := ev.TeamID, ev.ChannelID, ev.TS
+			go func() {
+				hctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if d.hydrateMissingUsers(hctx, teamID, ids) {
+					d.rpcServer.Broadcast(rpc.Event{Type: "message_changed", TeamID: teamID, ChannelID: chID, TS: msgTS})
+				}
+			}()
+		}
 
 		selfID := d.selfUserID(ev.TeamID)
 		if ev.UserID != "" && ev.UserID != selfID {
@@ -318,6 +458,116 @@ func containsMention(text, selfUserID string) bool {
 	return false
 }
 
+var (
+	reMentionUserID = regexp.MustCompile(`<@([UW][A-Z0-9]+)(?:\|[^>]+)?>`)
+	reBlockUserID   = regexp.MustCompile(`"user_id"\s*:\s*"([UW][A-Z0-9]+)"`)
+)
+
+func isSlackUserID(id string) bool {
+	if len(id) < 4 {
+		return false
+	}
+	if id[0] != 'U' && id[0] != 'W' {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func collectUserIDsFromMessages(msgs []store.Message) []string {
+	var ids []string
+	seen := make(map[string]bool)
+	add := func(id string) {
+		if isSlackUserID(id) && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	for _, m := range msgs {
+		add(m.UserID)
+		for _, sub := range reMentionUserID.FindAllStringSubmatch(m.Text, -1) {
+			if len(sub) > 1 {
+				add(sub[1])
+			}
+		}
+		for _, b := range m.Blocks {
+			for _, sub := range reBlockUserID.FindAllStringSubmatch(string(b), -1) {
+				if len(sub) > 1 {
+					add(sub[1])
+				}
+			}
+		}
+	}
+	return ids
+}
+
+// hydrateMissingUsers fetches any user IDs (e.g. Slack Connect external users) missing from
+// the local users table via Slack's users.info API, caching them in SQLite.
+func (d *Daemon) hydrateMissingUsers(ctx context.Context, teamID string, rawIDs []string) bool {
+	if teamID == "" || len(rawIDs) == 0 {
+		return false
+	}
+	missing, err := d.store.MissingUserIDs(teamID, rawIDs)
+	if err != nil || len(missing) == 0 {
+		return false
+	}
+	rt, err := d.getRuntime(teamID)
+	if err != nil {
+		return false
+	}
+
+	now := time.Now()
+	d.mu.RLock()
+	var toFetch []string
+	for _, uid := range missing {
+		if !isSlackUserID(uid) {
+			continue
+		}
+		key := teamID + "/" + uid
+		if exp, ok := d.missingUsers[key]; ok && now.Before(exp) {
+			continue
+		}
+		toFetch = append(toFetch, uid)
+		if len(toFetch) >= 15 {
+			break
+		}
+	}
+	d.mu.RUnlock()
+	if len(toFetch) == 0 {
+		return false
+	}
+
+	var resolved []store.User
+	for _, uid := range toFetch {
+		uctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		u, uerr := rt.client.GetUserInfo(uctx, uid)
+		cancel()
+		if uerr != nil {
+			if errors.Is(uerr, slack.ErrAuthExpired) {
+				break
+			}
+			d.mu.Lock()
+			d.missingUsers[teamID+"/"+uid] = time.Now().Add(30 * time.Minute)
+			d.mu.Unlock()
+			continue
+		}
+		resolved = append(resolved, u)
+	}
+	if len(resolved) == 0 {
+		return false
+	}
+	if err := d.store.UpsertUsers(resolved); err != nil {
+		return false
+	}
+	d.rpcServer.Broadcast(rpc.Event{Type: "users_changed", TeamID: teamID})
+	return true
+}
+
 func (d *Daemon) getRuntime(teamID string) (*workspaceRuntime, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -353,6 +603,8 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 				AuthError: rt.authErr,
 			})
 		}
+		latestVer := d.latestVersion
+		updateURL := d.updateURL
 		d.mu.RUnlock()
 		inbox, _ := d.store.Inbox("", false)
 		unread, mentions := 0, 0
@@ -361,11 +613,55 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			mentions += it.MentionCount
 		}
 		return rpc.StatusResult{
-			PID:        os.Getpid(),
-			Workspaces: ws,
-			Unread:     unread,
-			Mentions:   mentions,
+			PID:           os.Getpid(),
+			Version:       version.Version,
+			LatestVersion: latestVer,
+			UpdateURL:     updateURL,
+			Workspaces:    ws,
+			Unread:        unread,
+			Mentions:      mentions,
 		}, nil
+
+	case "shutdown":
+		d.mu.RLock()
+		stopFn := d.stopFn
+		d.mu.RUnlock()
+		if stopFn != nil {
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				stopFn()
+			}()
+		}
+		return map[string]bool{"ok": true}, nil
+
+	case "cloud_sync":
+		var p struct {
+			Action string `json:"action"` // push | pull
+			Dir    string `json:"dir,omitempty"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		syncDir := p.Dir
+		if syncDir == "" {
+			syncDir = d.cfg.CloudSyncDir
+		}
+		if syncDir == "" {
+			return nil, errors.New("cloud sync directory is not configured; run `slack-rex cloud setup --icloud|--gdrive|--dir <path>`")
+		}
+		snapPath := filepath.Join(syncDir, "cache-snapshot.db")
+		switch p.Action {
+		case "pull":
+			stats, err := d.store.ImportSnapshot(snapPath)
+			if err != nil {
+				return nil, err
+			}
+			d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed"})
+			return map[string]any{"path": snapPath, "imported": stats}, nil
+		default:
+			if err := d.store.SnapshotTo(snapPath); err != nil {
+				return nil, err
+			}
+			return map[string]any{"path": snapPath, "ok": true}, nil
+		}
 
 	case "workspaces":
 		return d.store.ListWorkspaces()
@@ -417,6 +713,9 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 				}
 			}
 		}
+		if d.hydrateMissingUsers(ctx, ch.TeamID, collectUserIDsFromMessages(msgs)) {
+			msgs, _ = d.store.ListMessages(ch.TeamID, ch.ID, limit)
+		}
 		return rpc.MessagesResult{Channel: ch, Messages: msgs}, nil
 
 	case "thread":
@@ -441,6 +740,9 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 					msgs, _ = d.store.ListThreadReplies(ch.TeamID, ch.ID, p.ThreadTS, 200)
 				}
 			}
+		}
+		if d.hydrateMissingUsers(ctx, ch.TeamID, collectUserIDsFromMessages(msgs)) {
+			msgs, _ = d.store.ListThreadReplies(ch.TeamID, ch.ID, p.ThreadTS, 200)
 		}
 		return rpc.MessagesResult{Channel: ch, Messages: msgs}, nil
 
@@ -572,12 +874,35 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err := d.store.SetChannelMuted(ch.TeamID, ch.ID, p.Muted); err != nil {
 			return nil, err
 		}
+		// Persist local mute preference in config.json as well so restarts never drop mutes.
+		d.mu.Lock()
+		nextList := make([]string, 0, len(d.cfg.MutedChannels)+1)
+		seen := false
+		for _, id := range d.cfg.MutedChannels {
+			if id == ch.ID {
+				seen = true
+				if !p.Muted {
+					continue
+				}
+			}
+			nextList = append(nextList, id)
+		}
+		if p.Muted && !seen {
+			nextList = append(nextList, ch.ID)
+		}
+		d.cfg.MutedChannels = nextList
+		cfgCopy := d.cfg
+		d.mu.Unlock()
+		_ = config.Save(d.paths.ConfigPath, cfgCopy)
+
 		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
 		if rt, rerr := d.getRuntime(ch.TeamID); rerr == nil {
 			go func() {
 				mctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				_ = rt.client.SetChannelMuted(mctx, ch.ID, p.Muted)
+				if merr := rt.client.SetChannelMuted(mctx, ch.ID, p.Muted); merr != nil {
+					log.Printf("daemon: sync mute %s to Slack failed: %v", ch.ID, merr)
+				}
 			}()
 		}
 		return map[string]any{"channel_id": ch.ID, "muted": p.Muted}, nil

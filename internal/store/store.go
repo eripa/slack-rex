@@ -145,6 +145,7 @@ type Message struct {
 	CreatedAt   int64             `json:"created_at"`
 	// Enriched on read:
 	AuthorName string `json:"author_name,omitempty"`
+	AvatarURL  string `json:"avatar_url,omitempty"`
 }
 
 // Draft represents a staged (unsent) reply created by the user or an agent.
@@ -312,6 +313,7 @@ func (s *Store) migrate() error {
 	for _, alter := range []string{
 		`ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]';`,
 		`ALTER TABLE messages ADD COLUMN blocks_json TEXT NOT NULL DEFAULT '[]';`,
+		`ALTER TABLE messages ADD COLUMN avatar_url TEXT NOT NULL DEFAULT '';`,
 	} {
 		_, _ = s.db.Exec(alter)
 	}
@@ -447,6 +449,57 @@ func (s *Store) ListUsers(teamID string) ([]User, error) {
 	return out, rows.Err()
 }
 
+// MissingUserIDs returns the subset of ids not present in the users table for teamID.
+func (s *Store) MissingUserIDs(teamID string, ids []string) ([]string, error) {
+	if teamID == "" || len(ids) == 0 {
+		return nil, nil
+	}
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(unique))
+	args := make([]any, 0, len(unique)+1)
+	args = append(args, teamID)
+	for i, id := range unique {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	q := fmt.Sprintf(`SELECT id FROM users WHERE team_id = ? AND id IN (%s)`, strings.Join(placeholders, ","))
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	present := make(map[string]bool, len(unique))
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		present[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var missing []string
+	for _, id := range unique {
+		if !present[id] {
+			missing = append(missing, id)
+		}
+	}
+	return missing, nil
+}
+
 // UpsertChannels inserts or updates a batch of channels in a transaction.
 func (s *Store) UpsertChannels(channels []Channel) error {
 	if len(channels) == 0 {
@@ -549,6 +602,35 @@ func (s *Store) IncrementUnread(teamID, channelID, ts string, isMention bool) er
 
 // ListChannels returns channels enriched with DisplayName and TeamName.
 func (s *Store) ListChannels(teamID string) ([]Channel, error) {
+	// Load user handle lookup map & workspace self-user map for readable MPIM ("group DM") names.
+	usersByTeamHandle := make(map[string]map[string]User)
+	selfHandleByTeam := make(map[string]string)
+	if wsList, err := s.ListWorkspaces(); err == nil {
+		for _, w := range wsList {
+			if w.UserName != "" {
+				selfHandleByTeam[w.TeamID] = strings.ToLower(w.UserName)
+			}
+		}
+	}
+	if allUsers, err := s.ListUsers(teamID); err == nil {
+		for _, u := range allUsers {
+			m := usersByTeamHandle[u.TeamID]
+			if m == nil {
+				m = make(map[string]User)
+				usersByTeamHandle[u.TeamID] = m
+			}
+			if u.Name != "" {
+				m[strings.ToLower(u.Name)] = u
+			}
+			if u.DisplayName != "" {
+				lh := strings.ToLower(u.DisplayName)
+				if _, exists := m[lh]; !exists {
+					m[lh] = u
+				}
+			}
+		}
+	}
+
 	query := `
 		SELECT c.team_id, c.id, c.name, c.kind, c.is_private, c.is_member, c.is_muted, c.is_starred,
 		       c.dm_user_id, c.topic, c.purpose, c.last_read, c.latest_ts, c.unread_count, c.mention_count, c.updated_at,
@@ -584,21 +666,35 @@ func (s *Store) ListChannels(teamID string) ([]Channel, error) {
 		c.IsMember = isMem != 0
 		c.IsMuted = isMuted != 0
 		c.IsStarred = isStar != 0
-		c.DisplayName = formatChannelDisplay(c, uDisp, uReal, uName)
+		c.DisplayName = formatChannelDisplay(c, uDisp, uReal, uName, selfHandleByTeam[c.TeamID], usersByTeamHandle[c.TeamID])
 		out = append(out, c)
 	}
 	return out, rows.Err()
 }
 
-func formatChannelDisplay(c Channel, uDisp, uReal, uName string) string {
+func formatChannelDisplay(c Channel, uDisp, uReal, uName, selfHandle string, byHandle map[string]User) string {
 	switch c.Kind {
 	case "dm":
-		for _, cand := range []string{uDisp, uReal, uName, c.Name, c.DMUserID, c.ID} {
+		for _, cand := range []string{uDisp, uReal, uName} {
+			if cand != "" {
+				return "@" + strings.TrimPrefix(cand, "@")
+			}
+		}
+		switch strings.ToUpper(c.DMUserID) {
+		case "USLACKBOT":
+			return "@Slackbot"
+		case "USLACK":
+			return "@Slack"
+		}
+		for _, cand := range []string{c.Name, c.DMUserID, c.ID} {
 			if cand != "" {
 				return "@" + strings.TrimPrefix(cand, "@")
 			}
 		}
 	case "mpim":
+		if readable := formatMPIMDisplay(c.Name, c.Purpose, selfHandle, byHandle); readable != "" {
+			return readable
+		}
 		if c.Name != "" {
 			return c.Name
 		}
@@ -609,6 +705,83 @@ func formatChannelDisplay(c Channel, uDisp, uReal, uName string) string {
 		}
 	}
 	return c.ID
+}
+
+// formatMPIMDisplay turns raw Slack group-DM slugs like "mpdm-alice--bob--carol-1"
+// into concise, human-readable participant lists like "Alice, Carol" (omitting self).
+func formatMPIMDisplay(name, purpose, selfHandle string, byHandle map[string]User) string {
+	var handles []string
+	if strings.HasPrefix(name, "mpdm-") {
+		body := strings.TrimPrefix(name, "mpdm-")
+		// Strip trailing numeric discriminator (e.g. "-1", "-2").
+		if idx := strings.LastIndexByte(body, '-'); idx > 0 {
+			allDigits := true
+			for _, r := range body[idx+1:] {
+				if r < '0' || r > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits && idx+1 < len(body) {
+				body = body[:idx]
+			}
+		}
+		for _, part := range strings.Split(body, "--") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				handles = append(handles, part)
+			}
+		}
+	}
+	// Fallback: Slack often populates Purpose with "Group messaging with: @alice @bob @carol".
+	if len(handles) == 0 && strings.Contains(purpose, "@") {
+		for _, field := range strings.Fields(purpose) {
+			if strings.HasPrefix(field, "@") {
+				h := strings.TrimRight(strings.TrimPrefix(field, "@"), ",.;:")
+				if h != "" {
+					handles = append(handles, h)
+				}
+			}
+		}
+	}
+	if len(handles) == 0 {
+		return ""
+	}
+
+	resolveShort := func(handle string) string {
+		lh := strings.ToLower(handle)
+		if u, ok := byHandle[lh]; ok {
+			best := u.BestName()
+			if best != "" {
+				// Use first name for multi-word real names so group DMs stay readable in narrow sidebars.
+				if fields := strings.Fields(best); len(fields) >= 2 && len(best) > 12 {
+					return fields[0]
+				}
+				return best
+			}
+		}
+		// Clean up handle like "jane.doe" -> "Jane" or "alice" -> "Alice".
+		clean := strings.SplitN(handle, ".", 2)[0]
+		if len(clean) > 0 {
+			return strings.ToUpper(clean[:1]) + clean[1:]
+		}
+		return handle
+	}
+
+	var names []string
+	var fallbackNames []string
+	for _, h := range handles {
+		resolved := resolveShort(h)
+		fallbackNames = append(fallbackNames, resolved)
+		if selfHandle != "" && strings.EqualFold(h, selfHandle) {
+			continue
+		}
+		names = append(names, resolved)
+	}
+	if len(names) == 0 {
+		names = fallbackNames
+	}
+	return strings.Join(names, ", ")
 }
 
 // ResolveChannel resolves a channel by ID, #name, @username, or display name.
@@ -682,8 +855,8 @@ func (s *Store) UpsertMessage(m Message) error {
 	defer tx.Rollback()
 
 	_, err = tx.Exec(`
-		INSERT INTO messages(team_id, channel_id, ts, thread_ts, user_id, bot_id, username, text, subtype, edited_ts, reply_count, latest_reply, reactions_json, files_json, attachments_json, blocks_json, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO messages(team_id, channel_id, ts, thread_ts, user_id, bot_id, username, text, subtype, edited_ts, reply_count, latest_reply, reactions_json, files_json, attachments_json, blocks_json, avatar_url, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(team_id, channel_id, ts) DO UPDATE SET
 			thread_ts=CASE WHEN excluded.thread_ts != '' THEN excluded.thread_ts ELSE messages.thread_ts END,
 			user_id=CASE WHEN excluded.user_id != '' THEN excluded.user_id ELSE messages.user_id END,
@@ -696,8 +869,9 @@ func (s *Store) UpsertMessage(m Message) error {
 			reactions_json=CASE WHEN excluded.reactions_json != '[]' THEN excluded.reactions_json ELSE messages.reactions_json END,
 			files_json=CASE WHEN excluded.files_json != '[]' THEN excluded.files_json ELSE messages.files_json END,
 			attachments_json=CASE WHEN excluded.attachments_json != '[]' THEN excluded.attachments_json ELSE messages.attachments_json END,
-			blocks_json=CASE WHEN excluded.blocks_json != '[]' THEN excluded.blocks_json ELSE messages.blocks_json END
-	`, m.TeamID, m.ChannelID, m.TS, m.ThreadTS, m.UserID, m.BotID, m.Username, m.Text, m.Subtype, m.EditedTS, m.ReplyCount, m.LatestReply, string(reactJSON), string(filesJSON), string(attJSON), string(blocksJSON), m.CreatedAt)
+			blocks_json=CASE WHEN excluded.blocks_json != '[]' THEN excluded.blocks_json ELSE messages.blocks_json END,
+			avatar_url=CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE messages.avatar_url END
+	`, m.TeamID, m.ChannelID, m.TS, m.ThreadTS, m.UserID, m.BotID, m.Username, m.Text, m.Subtype, m.EditedTS, m.ReplyCount, m.LatestReply, string(reactJSON), string(filesJSON), string(attJSON), string(blocksJSON), m.AvatarURL, m.CreatedAt)
 	if err != nil {
 		return err
 	}
@@ -793,7 +967,8 @@ func (s *Store) ListMessages(teamID, channelID string, limit int) ([]Message, er
 	rows, err := s.db.Query(`
 		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
 		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
-		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, ''),
+		       COALESCE(NULLIF(m.avatar_url, ''), u.avatar_url, '')
 		FROM messages m
 		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
 		WHERE m.team_id = ? AND m.channel_id = ?
@@ -824,7 +999,8 @@ func (s *Store) ListThreadReplies(teamID, channelID, threadTS string, limit int)
 	rows, err := s.db.Query(`
 		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
 		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
-		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, ''),
+		       COALESCE(NULLIF(m.avatar_url, ''), u.avatar_url, '')
 		FROM messages m
 		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
 		WHERE m.team_id = ? AND m.channel_id = ? AND (m.ts = ? OR m.thread_ts = ?)
@@ -853,7 +1029,8 @@ func (s *Store) SearchLocal(teamID, query string, limit int) ([]Message, error) 
 	sqlStr := `
 		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
 		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
-		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, '')
+		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, ''),
+		       COALESCE(NULLIF(m.avatar_url, ''), u.avatar_url, '')
 		FROM messages_fts f
 		JOIN messages m ON m.team_id = f.team_id AND m.channel_id = f.channel_id AND m.ts = f.ts
 		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
@@ -884,7 +1061,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 		if err := rows.Scan(
 			&m.TeamID, &m.ChannelID, &m.TS, &m.ThreadTS, &m.UserID, &m.BotID, &m.Username, &m.Text, &m.Subtype,
 			&m.EditedTS, &m.ReplyCount, &m.LatestReply, &reactRaw, &filesRaw, &attRaw, &blocksRaw, &m.CreatedAt,
-			&uDisp, &uReal, &uName,
+			&uDisp, &uReal, &uName, &m.AvatarURL,
 		); err != nil {
 			return nil, err
 		}
@@ -1046,7 +1223,7 @@ func (s *Store) Inbox(teamID string, includeMuted bool) ([]InboxItem, error) {
 		if c.UnreadCount == 0 && c.MentionCount == 0 && !hasDraft {
 			continue
 		}
-		if c.IsMuted && !includeMuted && c.MentionCount == 0 && !hasDraft {
+		if c.IsMuted && !includeMuted && !hasDraft {
 			continue
 		}
 

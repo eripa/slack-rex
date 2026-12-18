@@ -21,7 +21,7 @@ type Response struct {
 
 // Event is pushed over a `subscribe` stream whenever Slack or local state changes.
 type Event struct {
-	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction | inbox_changed | typing | connected | auth_error | draft_changed
+	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction | inbox_changed | typing | connected | auth_error | draft_changed | update_available
 	TeamID    string         `json:"team_id,omitempty"`
 	ChannelID string         `json:"channel_id,omitempty"`
 	TS        string         `json:"ts,omitempty"`
@@ -32,10 +32,13 @@ type Event struct {
 
 // StatusResult describes daemon health and connected workspaces.
 type StatusResult struct {
-	PID        int               `json:"pid"`
-	Workspaces []WorkspaceStatus `json:"workspaces"`
-	Unread     int               `json:"unread_count"`
-	Mentions   int               `json:"mention_count"`
+	PID           int               `json:"pid"`
+	Version       string            `json:"version,omitempty"`
+	LatestVersion string            `json:"latest_version,omitempty"`
+	UpdateURL     string            `json:"update_url,omitempty"`
+	Workspaces    []WorkspaceStatus `json:"workspaces"`
+	Unread        int               `json:"unread_count"`
+	Mentions      int               `json:"mention_count"`
 }
 
 // WorkspaceStatus reports per-workspace connection health.

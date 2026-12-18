@@ -27,8 +27,12 @@ func TestEncodeStatusAndTracker(t *testing.T) {
 	if !strings.Contains(out, "\x1b]7501;state=blocked:id=dm/T1/D1:kind=question:app=slack:") {
 		t.Fatalf("missing blocked DM OSC 7501 sequence: %q", out)
 	}
-	if strings.Contains(out, "C9") {
-		t.Fatalf("noisy non-mention channel should not emit blocked status: %q", out)
+	// Non-mention unread channels should be aggregated under one compact summary pill, not individual C9 records.
+	if strings.Contains(out, "id=unread/T1/C9") {
+		t.Fatalf("channel unread should be aggregated rather than emitting per-channel record: %q", out)
+	}
+	if !strings.Contains(out, "\x1b]7501;state=blocked:id=unread/channels:kind=question:app=slack:") {
+		t.Fatalf("missing aggregated unread channels summary pill: %q", out)
 	}
 	// Verify base64 message had newline sanitized to space.
 	wantMsg := base64.StdEncoding.EncodeToString([]byte("Hey there!"))
@@ -36,12 +40,15 @@ func TestEncodeStatusAndTracker(t *testing.T) {
 		t.Fatalf("expected sanitized msg %q in %q", wantMsg, out)
 	}
 
-	// Clearing inbox should emit state=clear for dm/T1/D1.
+	// Clearing inbox should emit state=clear for dm/T1/D1 and unread/channels.
 	buf.Reset()
 	tr.Sync(nil, []rpc.WorkspaceStatus{{TeamID: "T1", TeamName: "Acme", AuthError: "expired"}})
 	out2 := buf.String()
 	if !strings.Contains(out2, "\x1b]7501;state=clear:id=dm/T1/D1\x1b\\") {
 		t.Fatalf("expected clear sequence for resolved DM: %q", out2)
+	}
+	if !strings.Contains(out2, "\x1b]7501;state=clear:id=unread/channels\x1b\\") {
+		t.Fatalf("expected clear sequence for unread/channels summary: %q", out2)
 	}
 	if !strings.Contains(out2, "state=blocked:id=auth/T1:kind=auth:app=slack:") {
 		t.Fatalf("expected auth blocked sequence: %q", out2)

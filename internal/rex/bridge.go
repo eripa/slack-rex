@@ -1,6 +1,7 @@
 package rex
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // InRex reports whether the current process is running inside a Rex terminal block.
@@ -16,20 +18,33 @@ func InRex() bool {
 }
 
 // Open opens a URL or file on the user's Rex client machine using `rex open`,
-// falling back to macOS `open` / Linux `xdg-open` outside Rex.
+// falling back to macOS `open` / Linux `xdg-open` when outside Rex or when
+// Rex Remote Control is disabled.
 func Open(target string) error {
 	if target == "" {
 		return nil
 	}
 	if _, err := exec.LookPath("rex"); err == nil && InRex() {
-		return exec.Command("rex", "open", target).Start()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := exec.CommandContext(ctx, "rex", "open", target).Run(); err == nil {
+			return nil
+		}
 	}
+	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", target).Start()
+		cmd = exec.Command("open", target)
 	default:
-		return exec.Command("xdg-open", target).Start()
+		cmd = exec.Command("xdg-open", target)
 	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if msg := strings.TrimSpace(string(out)); msg != "" {
+			return fmt.Errorf("open %s: %w (%s)", target, err, msg)
+		}
+		return fmt.Errorf("open %s: %w", target, err)
+	}
+	return nil
 }
 
 // PopOutTab opens a dedicated Rex tab running `slack-rex tui` focused on one channel/thread.

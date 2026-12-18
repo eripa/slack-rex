@@ -220,9 +220,14 @@ type userBootRaw struct {
 		ID    string `json:"id"`
 		Name  string `json:"name"`
 		Prefs struct {
-			MutedChannels string `json:"muted_channels"`
+			MutedChannels         string `json:"muted_channels"`
+			AllNotificationsPrefs string `json:"all_notifications_prefs"`
 		} `json:"prefs"`
 	} `json:"self"`
+	Prefs struct {
+		MutedChannels         string `json:"muted_channels"`
+		AllNotificationsPrefs string `json:"all_notifications_prefs"`
+	} `json:"prefs"`
 	Team struct {
 		ID     string `json:"id"`
 		Name   string `json:"name"`
@@ -277,9 +282,13 @@ func (c *Client) Boot(ctx context.Context) (BootData, error) {
 			teamID = c.teamID
 		}
 		muted := make(map[string]bool)
-		for _, id := range strings.Split(raw.Self.Prefs.MutedChannels, ",") {
-			if id = strings.TrimSpace(id); id != "" {
-				muted[id] = true
+		parseMutedPrefs(raw.Self.Prefs.MutedChannels, raw.Self.Prefs.AllNotificationsPrefs, muted)
+		parseMutedPrefs(raw.Prefs.MutedChannels, raw.Prefs.AllNotificationsPrefs, muted)
+		if len(muted) == 0 {
+			if prefMuted, perr := c.GetMutedChannels(ctx); perr == nil {
+				for id := range prefMuted {
+					muted[id] = true
+				}
 			}
 		}
 		starred := make(map[string]bool)
@@ -318,6 +327,13 @@ func (c *Client) Boot(ctx context.Context) (BootData, error) {
 	chans, cerr := c.ListConversations(ctx)
 	if cerr != nil {
 		return BootData{}, cerr
+	}
+	if prefMuted, perr := c.GetMutedChannels(ctx); perr == nil && len(prefMuted) > 0 {
+		for i := range chans {
+			if prefMuted[chans[i].ID] {
+				chans[i].IsMuted = true
+			}
+		}
 	}
 	return BootData{
 		Workspace: store.Workspace{
@@ -475,6 +491,10 @@ func (c *Client) ListUsers(ctx context.Context) ([]store.User, error) {
 					StatusText  string `json:"status_text"`
 					StatusEmoji string `json:"status_emoji"`
 					Image72     string `json:"image_72"`
+					Image48     string `json:"image_48"`
+					Image32     string `json:"image_32"`
+					Image192    string `json:"image_192"`
+					Image24     string `json:"image_24"`
 				} `json:"profile"`
 			} `json:"members"`
 			ResponseMetadata struct {
@@ -489,6 +509,7 @@ func (c *Client) ListUsers(ctx context.Context) ([]store.User, error) {
 			if realName == "" {
 				realName = m.Profile.RealName
 			}
+			avatarURL := firstNonEmpty(m.Profile.Image72, m.Profile.Image48, m.Profile.Image192, m.Profile.Image32, m.Profile.Image24)
 			all = append(all, store.User{
 				TeamID:      c.teamID,
 				ID:          m.ID,
@@ -498,7 +519,7 @@ func (c *Client) ListUsers(ctx context.Context) ([]store.User, error) {
 				Title:       m.Profile.Title,
 				StatusText:  m.Profile.StatusText,
 				StatusEmoji: m.Profile.StatusEmoji,
-				AvatarURL:   m.Profile.Image72,
+				AvatarURL:   avatarURL,
 				IsBot:       m.IsBot,
 				Deleted:     m.Deleted,
 			})
@@ -511,16 +532,118 @@ func (c *Client) ListUsers(ctx context.Context) ([]store.User, error) {
 	return all, nil
 }
 
+// GetUserInfo fetches profile details for a single user ID (including external Slack Connect users).
+func (c *Client) GetUserInfo(ctx context.Context, userID string) (store.User, error) {
+	if strings.TrimSpace(userID) == "" {
+		return store.User{}, errors.New("empty user ID")
+	}
+	var resp struct {
+		User struct {
+			ID       string `json:"id"`
+			Name     string `json:"name"`
+			RealName string `json:"real_name"`
+			IsBot    bool   `json:"is_bot"`
+			Deleted  bool   `json:"deleted"`
+			Profile  struct {
+				DisplayName string `json:"display_name"`
+				RealName    string `json:"real_name"`
+				Title       string `json:"title"`
+				StatusText  string `json:"status_text"`
+				StatusEmoji string `json:"status_emoji"`
+				Image72     string `json:"image_72"`
+				Image48     string `json:"image_48"`
+				Image192    string `json:"image_192"`
+				Image32     string `json:"image_32"`
+				Image24     string `json:"image_24"`
+			} `json:"profile"`
+		} `json:"user"`
+	}
+	if err := c.postForm(ctx, "users.info", url.Values{"user": {userID}}, &resp); err != nil {
+		return store.User{}, err
+	}
+	u := resp.User
+	if u.ID == "" {
+		return store.User{}, fmt.Errorf("users.info %s returned empty user", userID)
+	}
+	realName := firstNonEmpty(u.RealName, u.Profile.RealName)
+	avatarURL := firstNonEmpty(u.Profile.Image72, u.Profile.Image48, u.Profile.Image192, u.Profile.Image32, u.Profile.Image24)
+	return store.User{
+		TeamID:      c.teamID,
+		ID:          u.ID,
+		Name:        u.Name,
+		RealName:    realName,
+		DisplayName: u.Profile.DisplayName,
+		Title:       u.Profile.Title,
+		StatusText:  u.Profile.StatusText,
+		StatusEmoji: u.Profile.StatusEmoji,
+		AvatarURL:   avatarURL,
+		IsBot:       u.IsBot,
+		Deleted:     u.Deleted,
+	}, nil
+}
+
+type rawIcons struct {
+	Image72 string `json:"image_72"`
+	Image64 string `json:"image_64"`
+	Image48 string `json:"image_48"`
+	Image36 string `json:"image_36"`
+	Image32 string `json:"image_32"`
+	Emoji   string `json:"emoji"`
+}
+
+func (ic *rawIcons) bestURL() string {
+	if ic == nil {
+		return ""
+	}
+	return firstNonEmpty(ic.Image72, ic.Image64, ic.Image48, ic.Image36, ic.Image32)
+}
+
+type rawUserProfile struct {
+	DisplayName string `json:"display_name"`
+	RealName    string `json:"real_name"`
+	Name        string `json:"name"`
+	FirstName   string `json:"first_name"`
+	Image72     string `json:"image_72"`
+	Image48     string `json:"image_48"`
+	Image32     string `json:"image_32"`
+}
+
+func (up *rawUserProfile) bestName() string {
+	if up == nil {
+		return ""
+	}
+	return firstNonEmpty(up.DisplayName, up.RealName, up.Name, up.FirstName)
+}
+
+func (up *rawUserProfile) bestAvatar() string {
+	if up == nil {
+		return ""
+	}
+	return firstNonEmpty(up.Image72, up.Image48, up.Image32)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 type rawMessage struct {
-	Type       string `json:"type"`
-	Subtype    string `json:"subtype"`
-	TS         string `json:"ts"`
-	ThreadTS   string `json:"thread_ts"`
-	User       string `json:"user"`
-	BotID      string `json:"bot_id"`
-	Username   string `json:"username"`
-	BotProfile *struct {
-		Name string `json:"name"`
+	Type        string          `json:"type"`
+	Subtype     string          `json:"subtype"`
+	TS          string          `json:"ts"`
+	ThreadTS    string          `json:"thread_ts"`
+	User        string          `json:"user"`
+	BotID       string          `json:"bot_id"`
+	Username    string          `json:"username"`
+	UserProfile *rawUserProfile `json:"user_profile"`
+	Icons       *rawIcons       `json:"icons"`
+	BotProfile  *struct {
+		Name  string    `json:"name"`
+		Icons *rawIcons `json:"icons"`
 	} `json:"bot_profile"`
 	Text        string `json:"text"`
 	ReplyCount  int    `json:"reply_count"`
@@ -543,6 +666,16 @@ func convertRawMessage(teamID, channelID string, rm rawMessage) store.Message {
 	if username == "" && rm.BotProfile != nil && rm.BotProfile.Name != "" {
 		username = rm.BotProfile.Name
 	}
+	if username == "" && rm.UserProfile != nil {
+		username = rm.UserProfile.bestName()
+	}
+	avatarURL := rm.Icons.bestURL()
+	if avatarURL == "" && rm.BotProfile != nil {
+		avatarURL = rm.BotProfile.Icons.bestURL()
+	}
+	if avatarURL == "" && rm.UserProfile != nil {
+		avatarURL = rm.UserProfile.bestAvatar()
+	}
 	return store.Message{
 		TeamID:      teamID,
 		ChannelID:   channelID,
@@ -551,6 +684,7 @@ func convertRawMessage(teamID, channelID string, rm rawMessage) store.Message {
 		UserID:      rm.User,
 		BotID:       rm.BotID,
 		Username:    username,
+		AvatarURL:   avatarURL,
 		Text:        rm.Text,
 		Subtype:     rm.Subtype,
 		EditedTS:    editedTS,
@@ -689,36 +823,69 @@ func (c *Client) MarkConversation(ctx context.Context, channelID, ts string) err
 	}, nil)
 }
 
-// SetChannelMuted mutes or unmutes a channel in Slack via users.prefs.get + users.prefs.set.
-func (c *Client) SetChannelMuted(ctx context.Context, channelID string, muted bool) error {
+func parseMutedPrefs(mutedCSV, allNotifJSON string, dst map[string]bool) {
+	for _, id := range strings.Split(mutedCSV, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			dst[id] = true
+		}
+	}
+	if strings.TrimSpace(allNotifJSON) != "" {
+		var parsed struct {
+			Channels map[string]struct {
+				Muted bool `json:"muted"`
+			} `json:"channels"`
+		}
+		if err := json.Unmarshal([]byte(allNotifJSON), &parsed); err == nil {
+			for id, ch := range parsed.Channels {
+				if ch.Muted && strings.TrimSpace(id) != "" {
+					dst[strings.TrimSpace(id)] = true
+				}
+			}
+		}
+	}
+}
+
+// GetMutedChannels fetches the user's muted channel IDs from Slack via users.prefs.get.
+func (c *Client) GetMutedChannels(ctx context.Context) (map[string]bool, error) {
 	var prefsResp struct {
 		Prefs struct {
-			MutedChannels string `json:"muted_channels"`
+			MutedChannels         string `json:"muted_channels"`
+			AllNotificationsPrefs string `json:"all_notifications_prefs"`
 		} `json:"prefs"`
 	}
 	if err := c.postForm(ctx, "users.prefs.get", nil, &prefsResp); err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool)
+	parseMutedPrefs(prefsResp.Prefs.MutedChannels, prefsResp.Prefs.AllNotificationsPrefs, out)
+	return out, nil
+}
+
+// SetChannelMuted mutes or unmutes a channel in Slack via users.prefs.get + users.prefs.set.
+func (c *Client) SetChannelMuted(ctx context.Context, channelID string, muted bool) error {
+	existingMap, err := c.GetMutedChannels(ctx)
+	if err != nil {
 		return err
 	}
-	existing := strings.Split(prefsResp.Prefs.MutedChannels, ",")
-	seen := make(map[string]bool, len(existing)+1)
-	var updated []string
-	for _, id := range existing {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			continue
-		}
-		if id == channelID && !muted {
-			continue
-		}
-		seen[id] = true
+	if muted {
+		existingMap[channelID] = true
+	} else {
+		delete(existingMap, channelID)
+	}
+	updated := make([]string, 0, len(existingMap))
+	for id := range existingMap {
 		updated = append(updated, id)
 	}
-	if muted && !seen[channelID] {
-		updated = append(updated, channelID)
+	csvVal := strings.Join(updated, ",")
+	prefsJSON, _ := json.Marshal(map[string]string{"muted_channels": csvVal})
+	if err := c.postForm(ctx, "users.prefs.set", url.Values{
+		"prefs": {string(prefsJSON)},
+	}, nil); err == nil {
+		return nil
 	}
 	return c.postForm(ctx, "users.prefs.set", url.Values{
 		"name":  {"muted_channels"},
-		"value": {strings.Join(updated, ",")},
+		"value": {csvVal},
 	}, nil)
 }
 
@@ -819,7 +986,17 @@ func (c *Client) UploadFile(ctx context.Context, channelID, threadTS, filePath, 
 	return urlResp.FileID, nil
 }
 
-// DownloadFile downloads a private Slack file URL to destPath using the session credentials.
+func isSlackAuthHost(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "slack.com" || strings.HasSuffix(host, ".slack.com")
+}
+
+// DownloadFile downloads a Slack file or public CDN image URL to destPath.
+// Session credentials are sent only to *.slack.com hosts.
 func (c *Client) DownloadFile(ctx context.Context, rawURL, destPath string) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
 		return err
@@ -828,7 +1005,11 @@ func (c *Client) DownloadFile(ctx context.Context, rawURL, destPath string) erro
 	if err != nil {
 		return err
 	}
-	c.applyHeaders(req)
+	if isSlackAuthHost(rawURL) {
+		c.applyHeaders(req)
+	} else {
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Slack/4.41.0 Chrome/130.0.0.0 Safari/537.36")
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err

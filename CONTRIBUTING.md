@@ -4,7 +4,7 @@ Thanks for your interest in contributing to `slack-rex`! We welcome bug reports,
 
 ## Branching Model
 
-- **`main`** — Stable release branch. Protected; only receives tested merges from `develop` (and emergency hotfixes).
+- **`main`** — Stable release branch. Protected; every merge to `main` automatically bumps the semver tag from conventional commits (`feat:` minor, `fix:` patch, `!:` major) and publishes a GitHub Release with macOS/Linux binaries and `checksums.txt`.
 - **`develop`** — Default integration branch for all new features and fixes. **Please target `develop` for all pull requests.**
 - **`feat/*` / `fix/*` / `docs/*`** — Short-lived topic branches branched off `develop`.
 

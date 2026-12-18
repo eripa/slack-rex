@@ -4,6 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -246,5 +250,115 @@ func TestTerminalWidthsAndTruncation(t *testing.T) {
 	sk := st.renderStrike("🖼️ strike ❤️ ⚠️")
 	if w1, w2 := ansi.StringWidth(sk), ansi.StringWidth(ansi.Strip(sk)); w1 != w2 {
 		t.Fatalf("renderStrike split grapheme cluster: ansiW=%d plainW=%d raw=%q", w1, w2, sk)
+	}
+}
+
+func TestSenderAvatarDecodingAndPlacement(t *testing.T) {
+	// Write a rectangular 60x40 opaque PNG and verify PrepareAvatarImage center-crops to 40x40 with rounded corners.
+	src := image.NewNRGBA(image.Rect(0, 0, 60, 40))
+	for y := 0; y < 40; y++ {
+		for x := 0; x < 60; x++ {
+			src.SetNRGBA(x, y, color.NRGBA{R: 80, G: 140, B: 220, A: 255})
+		}
+	}
+	avPath := filepath.Join(t.TempDir(), "avatar.png")
+	f, err := os.Create(avPath)
+	if err != nil {
+		t.Fatalf("create avatar.png: %v", err)
+	}
+	if err := png.Encode(f, src); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	_ = f.Close()
+
+	avImg, err := PrepareAvatarImage(avPath)
+	if err != nil {
+		t.Fatalf("PrepareAvatarImage: %v", err)
+	}
+	if b := avImg.Bounds(); b.Dx() != 40 || b.Dy() != 40 {
+		t.Fatalf("expected 40x40 square avatar, got %dx%d", b.Dx(), b.Dy())
+	}
+	if _, _, _, a := avImg.At(0, 0).RGBA(); a != 0 {
+		t.Fatalf("expected rounded corner (0,0) to be transparent, got alpha=%d", a)
+	}
+	if _, _, _, a := avImg.At(20, 20).RGBA(); a != 0xffff {
+		t.Fatalf("expected center (20,20) to be opaque, got alpha=%d", a)
+	}
+
+	// Render timeline with both a human user avatar (from userByID) and a bot/app avatar (from msg.AvatarURL).
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	ch := store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#engineering", Kind: "channel"}
+	m.channels = []store.Channel{ch}
+	m.activeChan = &ch
+	m.userByID["U1"] = store.User{ID: "U1", DisplayName: "Alice", AvatarURL: "https://example.com/alice.png"}
+	m.messages = []store.Message{
+		{TS: "1797520001.000100", UserID: "U1", AuthorName: "Alice", Text: "Hello from human"},
+		{TS: "1797520010.000100", UserID: "U1", AuthorName: "Alice", Text: "Grouped follow-up should NOT repeat avatar"},
+		{TS: "1797520020.000100", BotID: "B1", AuthorName: "GitHub", AvatarURL: "https://example.com/github.png", Text: "PR merged"},
+	}
+	m.avatars["https://example.com/alice.png"] = &avatarState{img: avImg}
+	m.avatars["https://example.com/github.png"] = &avatarState{img: avImg}
+	m.focus = focusTimeline
+
+	v := m.View()
+	var gotKeys []string
+	for _, im := range v.Images {
+		if strings.HasPrefix(im.Key, "avatar:") {
+			if im.Width != 2 || im.Height != 1 {
+				t.Fatalf("unexpected avatar box size: %+v", im)
+			}
+			if im.Clip == nil || im.Clip.Empty() {
+				t.Fatalf("avatar image missing Clip rect: %+v", im)
+			}
+			gotKeys = append(gotKeys, im.Key)
+		}
+	}
+	if len(gotKeys) != 2 {
+		t.Fatalf("expected exactly 2 avatar placements (Alice + GitHub, not grouped msg), got %v", gotKeys)
+	}
+	// Modal open must hide avatar overlays.
+	m.modal = modalHelp
+	vModal := m.View()
+	if len(vModal.Images) != 0 {
+		t.Fatalf("expected 0 images while modal is open, got %d", len(vModal.Images))
+	}
+}
+
+func TestSidebarRapidMarkReadAndMuteHidesUnreads(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m.unreadsOnly = true
+	m.channels = []store.Channel{
+		{TeamID: "T1", ID: "C1", DisplayName: "#alerts", Kind: "channel", UnreadCount: 3, MentionCount: 2},
+		{TeamID: "T1", ID: "C2", DisplayName: "#dev", Kind: "channel", UnreadCount: 2},
+		{TeamID: "T1", ID: "C3", DisplayName: "#general", Kind: "channel", UnreadCount: 1},
+	}
+	active := m.channels[0]
+	m.activeChan = &active
+	m.focus = focusSidebar
+	m.rebuildSidebarRows()
+
+	if got := m.unreadChannelCount(); got != 3 {
+		t.Fatalf("initial unreadChannelCount = %d, want 3", got)
+	}
+
+	// Muting #alerts (even with MentionCount > 0) must immediately hide it from Unreads.
+	m.Update(tea.KeyPressMsg{Code: 'M', Text: "M"})
+	if got := m.unreadChannelCount(); got != 2 {
+		t.Fatalf("after muting #alerts, unreadChannelCount = %d, want 2", got)
+	}
+	if sel := m.selectedSidebarChannel(); sel == nil || sel.ID != "C2" {
+		t.Fatalf("expected cursor on next unread C2, got %+v", sel)
+	}
+
+	// Pressing 'm' twice in a row without pressing Enter must mark C2 then C3 read cleanly.
+	m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	if got := m.unreadChannelCount(); got != 1 {
+		t.Fatalf("after first m, unreadChannelCount = %d, want 1", got)
+	}
+	m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	if got := m.unreadChannelCount(); got != 0 {
+		t.Fatalf("after second m, unreadChannelCount = %d, want 0", got)
 	}
 }

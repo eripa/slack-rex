@@ -24,6 +24,55 @@ local function exec_json(argv)
   return data
 end
 
+local function open_full_tab(title)
+  local _, err = rex.session.new_window{
+    label = title or "Slack",
+    layout = rex.layout.block{
+      flavor = "com.superlogical.terminal.shell",
+      label = title or "Slack",
+      options = {
+        command = { M.bin, "tui" },
+        shell = "none",
+      },
+    },
+  }
+  if err ~= nil then error(err, 0) end
+end
+
+local function open_or_focus_session()
+  local res = rex.call("session.list", {})
+  if res and res.sessions then
+    for _, s in ipairs(res.sessions) do
+      local lbl = string.lower(s.label or "")
+      if lbl == "slack" then
+        rex.invoke("session.select", { session_id = s.session_id })
+        return
+      end
+    end
+  end
+
+  local created, err = rex.call("session.create", {
+    label = "Slack",
+    initial_windows = {
+      {
+        window_label = "Slack",
+        layout = rex.layout.block{
+          flavor = "com.superlogical.terminal.shell",
+          label = "Slack",
+          options = {
+            command = { M.bin, "tui" },
+            shell = "none",
+          },
+        },
+      },
+    },
+  })
+  if err ~= nil or not created or not created.session_id then
+    error("Failed to create Slack session: " .. tostring(err), 0)
+  end
+  rex.invoke("session.select", { session_id = created.session_id })
+end
+
 local function popout_tab(title, team_id, channel_id, thread_ts)
   local cmd = { M.bin, "tui", "--channel", channel_id }
   if team_id and team_id ~= "" then
@@ -125,6 +174,28 @@ local function run_send_flow()
     error("Failed to send Slack message: " .. tostring(err or (r and r.stderr)), 0)
   end
 end
+
+-- 0. Open (or focus existing) dedicated full-screen Slack session in Rex
+rex.action{
+  name = "slack_open",
+  title = "Slack: Open Session",
+  category = "Slack",
+  keywords = "slack open session full switch focus launch",
+  run = function(ctx, args)
+    open_or_focus_session()
+  end,
+}
+
+-- 0b. Open full Slack TUI as a tab in the current Rex session
+rex.action{
+  name = "slack_tab",
+  title = "Slack: Open Tab",
+  category = "Slack",
+  keywords = "slack open tab window full tui",
+  run = function(ctx, args)
+    open_full_tab("Slack")
+  end,
+}
 
 -- 1. Global Inbox Quick-Triage & Quick-Reply (from any pane on Mac or iOS)
 rex.action{
@@ -337,6 +408,7 @@ function M.setup(opts)
   if opts.bin then M.bin = opts.bin end
 
   if opts.bindings ~= false then
+    rex.bind(opts.open_key or "alt+cmd+l", "slack_open")
     rex.bind(opts.inbox_key or "alt+cmd+s", "slack_inbox")
     rex.bind(opts.send_key or "alt+cmd+m", "slack_send")
     rex.bind(opts.toggle_key or "alt+cmd+k", "slack_toggle")
@@ -344,6 +416,8 @@ function M.setup(opts)
   end
 
   rex.mode("slack")
+  rex.bind("slack/l", "slack_open")
+  rex.bind("slack/t", "slack_tab")
   rex.bind("slack/i", "slack_inbox")
   rex.bind("slack/m", "slack_send")
   rex.bind("slack/k", "slack_toggle")

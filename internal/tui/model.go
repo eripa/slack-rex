@@ -18,7 +18,9 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/kvkenyon/slack-rex/internal/rex"
 	"github.com/kvkenyon/slack-rex/internal/rpc"
+	"github.com/kvkenyon/slack-rex/internal/service"
 	"github.com/kvkenyon/slack-rex/internal/store"
+	"github.com/kvkenyon/slack-rex/internal/updater"
 )
 
 // Options configures how the TUI starts (full workspace vs. focused pop-out tab/float).
@@ -95,6 +97,12 @@ type (
 	daemonEventMsg struct {
 		ev rpc.Event
 	}
+	daemonDisconnectedMsg  struct{}
+	daemonReconnectTickMsg struct{}
+	selfUpdateResultMsg    struct {
+		res updater.Result
+		err error
+	}
 	editorFinishedMsg struct {
 		text string
 		err  error
@@ -125,7 +133,18 @@ type (
 		grid  string
 		err   error
 	}
+	avatarReadyMsg struct {
+		url string
+		img image.Image
+		err error
+	}
 )
+
+type avatarState struct {
+	img     image.Image
+	loading bool
+	err     error
+}
 
 type inlineImageState struct {
 	key     string
@@ -147,6 +166,7 @@ type msgLineMeta struct {
 	msgIdx       int
 	isThreadHint bool
 	isDivider    bool
+	avatarURL    string
 	imgKey       string
 	imgRow       int
 	imgCols      int
@@ -219,6 +239,7 @@ type Model struct {
 	pendingFiles         []string
 
 	inlineImages    map[string]*inlineImageState
+	avatars         map[string]*avatarState
 	emojiImgLoading map[string]bool
 	nextImageID     uint32
 	refreshedChans  map[string]bool
@@ -233,15 +254,17 @@ type Model struct {
 	emojiIdx       int
 	emojiForInsert bool // true: insert into composer; false: react to selected message
 
-	statusLine   string
-	errLine      string
-	typingNotice string
-	previewName  string
-	previewPath  string
-	previewImg   image.Image
-	previewCols  int
-	previewRows  int
-	frameImages  []tea.Image
+	statusLine    string
+	errLine       string
+	typingNotice  string
+	latestVersion string
+	updateURL     string
+	previewName   string
+	previewPath   string
+	previewImg    image.Image
+	previewCols   int
+	previewRows   int
+	frameImages   []tea.Image
 
 	// Exact screen hit-boxes recorded during View() for click accuracy.
 	sidebarTabUnreads clickRect
@@ -312,8 +335,9 @@ func NewModel(opts Options) *Model {
 		userByID:        make(map[string]store.User),
 		draftsByKey:     make(map[string]store.Draft),
 		inlineImages:    make(map[string]*inlineImageState),
+		avatars:         make(map[string]*avatarState),
 		emojiImgLoading: make(map[string]bool),
-		nextImageID:     100,
+		nextImageID:     10000,
 		refreshedChans:  make(map[string]bool),
 		timelineScroll:  -1,
 		threadScroll:    -1,
@@ -435,12 +459,18 @@ func (m *Model) subscribeDaemonCmd() tea.Cmd {
 	return func() tea.Msg {
 		ch, err := m.client.Subscribe(m.ctx)
 		if err != nil {
-			return nil
+			if m.ctx.Err() != nil {
+				return nil
+			}
+			return daemonDisconnectedMsg{}
 		}
 		m.events = ch
 		ev, ok := <-ch
 		if !ok {
-			return nil
+			if m.ctx.Err() != nil {
+				return nil
+			}
+			return daemonDisconnectedMsg{}
 		}
 		return daemonEventMsg{ev: ev}
 	}
@@ -453,9 +483,30 @@ func (m *Model) waitNextEventCmd() tea.Cmd {
 	return func() tea.Msg {
 		ev, ok := <-m.events
 		if !ok {
-			return nil
+			if m.ctx.Err() != nil {
+				return nil
+			}
+			return daemonDisconnectedMsg{}
 		}
 		return daemonEventMsg{ev: ev}
+	}
+}
+
+func (m *Model) selfUpdateCmd() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.ctx, 60*time.Second)
+		defer cancel()
+		res, err := updater.Apply(ctx, updater.Options{})
+		if err != nil {
+			return selfUpdateResultMsg{res: res, err: err}
+		}
+		if res.Updated {
+			// Restart OS service if installed; otherwise ask the running daemon to exit so it restarts cleanly.
+			if rerr := service.Restart(); rerr != nil {
+				_ = m.client.Call(ctx, "shutdown", nil, nil)
+			}
+		}
+		return selfUpdateResultMsg{res: res}
 	}
 }
 
@@ -501,7 +552,7 @@ func (m *Model) rebuildSidebarRows() {
 
 	for _, c := range m.channels {
 		_, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]
-		isUnread := (c.UnreadCount > 0 && !c.IsMuted) || c.MentionCount > 0
+		isUnread := !c.IsMuted && (c.UnreadCount > 0 || c.MentionCount > 0)
 
 		if m.unreadsOnly {
 			if !isUnread && !hasDraft {
@@ -609,7 +660,7 @@ func (m *Model) unreadChannelCount() int {
 	n := 0
 	for _, c := range m.channels {
 		_, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]
-		if (c.UnreadCount > 0 && !c.IsMuted) || c.MentionCount > 0 || hasDraft {
+		if (!c.IsMuted && (c.UnreadCount > 0 || c.MentionCount > 0)) || hasDraft {
 			n++
 		}
 	}
@@ -675,6 +726,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.errLine = ""
 		m.workspaces = msg.status.Workspaces
+		m.latestVersion = msg.status.LatestVersion
+		m.updateURL = msg.status.UpdateURL
 		m.channels = msg.channels
 		m.channelByID = make(map[string]store.Channel, len(msg.channels))
 		for _, c := range msg.channels {
@@ -693,6 +746,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.rebuildSidebarRows()
 		m.msgCacheRev++
 		m.syncOSCStatus()
+		if m.statusLine == "Connecting to slack-rex daemon…" || m.statusLine == "Reconnecting to slack-rex daemon…" {
+			m.statusLine = ""
+		}
 
 		var cmds []tea.Cmd
 		if escCmd := m.flushESCCmd(); escCmd != nil {
@@ -717,6 +773,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.loadDraftIntoComposer()
 				cmds = append(cmds, m.loadMessagesCmd(c.TeamID, c.ID, false))
 				return m, tea.Batch(cmds...)
+			}
+		}
+		if m.activeChan != nil && len(m.messages) > 0 {
+			if avCmd := m.queueAvatarsCmd(m.activeChan.TeamID, m.messages); avCmd != nil {
+				cmds = append(cmds, avCmd)
 			}
 		}
 		m.statusLine = ""
@@ -751,6 +812,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if imgCmd := m.queueInlineImagesCmd(ch.TeamID, m.messages); imgCmd != nil {
 			cmds = append(cmds, imgCmd)
+		}
+		if avCmd := m.queueAvatarsCmd(ch.TeamID, m.messages); avCmd != nil {
+			cmds = append(cmds, avCmd)
 		}
 		if emoCmd := m.queueMessageCustomEmojisCmd(ch.TeamID, m.messages); emoCmd != nil {
 			cmds = append(cmds, emoCmd)
@@ -788,6 +852,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if imgCmd := m.queueInlineImagesCmd(msg.channel.TeamID, m.threadMsgs); imgCmd != nil {
 			tCmds = append(tCmds, imgCmd)
+		}
+		if avCmd := m.queueAvatarsCmd(msg.channel.TeamID, m.threadMsgs); avCmd != nil {
+			tCmds = append(tCmds, avCmd)
 		}
 		if emoCmd := m.queueMessageCustomEmojisCmd(msg.channel.TeamID, m.threadMsgs); emoCmd != nil {
 			tCmds = append(tCmds, emoCmd)
@@ -884,12 +951,55 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case avatarReadyMsg:
+		st := m.avatars[msg.url]
+		if st == nil {
+			st = &avatarState{}
+			m.avatars[msg.url] = st
+		}
+		st.loading = false
+		if msg.err != nil {
+			st.err = msg.err
+			// Collapse the reserved 3-col avatar slot cleanly on download/decode failure.
+			m.msgCacheRev++
+			return m, nil
+		}
+		st.img = msg.img
+		st.err = nil
+		return m, nil
+
+	case daemonDisconnectedMsg:
+		m.events = nil
+		if m.statusLine == "" {
+			m.statusLine = "Reconnecting to slack-rex daemon…"
+		}
+		return m, tea.Tick(1500*time.Millisecond, func(time.Time) tea.Msg {
+			return daemonReconnectTickMsg{}
+		})
+
+	case daemonReconnectTickMsg:
+		return m, tea.Batch(m.subscribeDaemonCmd(), m.loadBootstrapCmd())
+
+	case selfUpdateResultMsg:
+		if msg.err != nil {
+			m.errLine = "Update failed: " + msg.err.Error()
+			return m, nil
+		}
+		m.errLine = ""
+		if !msg.res.Updated {
+			m.statusLine = fmt.Sprintf("Already up to date (%s)", msg.res.CurrentVersion)
+			return m, nil
+		}
+		m.latestVersion = ""
+		m.statusLine = fmt.Sprintf("Updated to %s & restarted daemon — reopen TUI to load new UI", msg.res.LatestVersion)
+		return m, nil
+
 	case daemonEventMsg:
 		var cmds []tea.Cmd
 		cmds = append(cmds, m.waitNextEventCmd())
 		ev := msg.ev
 		switch ev.Type {
-		case "inbox_changed", "auth_error", "connected", "draft_changed":
+		case "inbox_changed", "auth_error", "connected", "draft_changed", "update_available", "users_changed":
 			cmds = append(cmds, m.loadBootstrapCmd())
 		case "message", "message_changed", "message_deleted", "reaction":
 			if m.activeChan != nil && ev.ChannelID == m.activeChan.ID {
@@ -1357,6 +1467,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "i", "a":
 		m.setFocus(focusComposer)
 		return m, nil
+	case "U":
+		m.errLine = ""
+		m.statusLine = "Checking GitHub Releases for update…"
+		return m, m.selfUpdateCmd()
 	case "u":
 		if !m.popoutMode {
 			m.unreadsOnly = !m.unreadsOnly
@@ -1403,8 +1517,36 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.loadBootstrapCmd()
 	case "m":
-		if m.activeChan != nil {
-			ch := *m.activeChan
+		var target *store.Channel
+		if m.focus == focusSidebar {
+			target = m.selectedSidebarChannel()
+		}
+		if target == nil {
+			if m.activeChan != nil && (m.activeChan.UnreadCount > 0 || m.activeChan.MentionCount > 0 || !m.unreadsOnly) {
+				target = m.activeChan
+			} else if sel := m.selectedSidebarChannel(); sel != nil {
+				target = sel
+			} else {
+				target = m.activeChan
+			}
+		}
+		if target != nil {
+			ch := *target
+			// Optimistically clear unread/mention counts so rapid `m`, `m`, `m` triage in the sidebar works instantaneously.
+			for i := range m.channels {
+				if m.channels[i].TeamID == ch.TeamID && m.channels[i].ID == ch.ID {
+					m.channels[i].UnreadCount = 0
+					m.channels[i].MentionCount = 0
+					m.channelByID[ch.ID] = m.channels[i]
+					break
+				}
+			}
+			if m.activeChan != nil && m.activeChan.ID == ch.ID {
+				m.activeChan.UnreadCount = 0
+				m.activeChan.MentionCount = 0
+			}
+			m.rebuildSidebarRows()
+			m.statusLine = "Marked " + ch.DisplayName + " read"
 			return m, func() tea.Msg {
 				err := m.client.Call(m.ctx, "mark_read", rpc.MarkReadParams{TeamID: ch.TeamID, Channel: ch.ID, Immediate: true}, nil)
 				return actionResultMsg{status: "Marked " + ch.DisplayName + " read", err: err, reInbox: true}
@@ -1425,9 +1567,19 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if !nextMuted {
 				verb = "Unmuted"
 			}
+			// Optimistically update mute state so the channel disappears from Unreads immediately.
+			for i := range m.channels {
+				if m.channels[i].TeamID == ch.TeamID && m.channels[i].ID == ch.ID {
+					m.channels[i].IsMuted = nextMuted
+					m.channelByID[ch.ID] = m.channels[i]
+					break
+				}
+			}
 			if m.activeChan != nil && m.activeChan.ID == ch.ID {
 				m.activeChan.IsMuted = nextMuted
 			}
+			m.rebuildSidebarRows()
+			m.statusLine = verb + " " + ch.DisplayName
 			return m, func() tea.Msg {
 				err := m.client.Call(m.ctx, "mute", rpc.MuteParams{TeamID: ch.TeamID, Channel: ch.ID, Muted: nextMuted}, nil)
 				return actionResultMsg{status: verb + " " + ch.DisplayName, err: err, reInbox: true}
@@ -1594,15 +1746,16 @@ func (m *Model) previewImageCmd(msg store.Message) tea.Cmd {
 		if !IsImageAttachment(f) {
 			continue
 		}
-		dlURL := f.Thumb360
+		dlURL := BestImageDownloadURL(f)
 		if dlURL == "" {
-			dlURL = f.URLPrivate
-		}
-		if dlURL == "" {
-			dlURL = f.URLPrivateDownload
+			continue
 		}
 		teamID := m.activeChan.TeamID
 		name := f.Name
+		fname := filepath.Base(f.Name)
+		if f.ID != "" {
+			fname = f.ID + "-" + fname
+		}
 		cols := m.width - 14
 		if cols > 64 {
 			cols = 64
@@ -1622,7 +1775,7 @@ func (m *Model) previewImageCmd(msg store.Message) tea.Cmd {
 			if err := m.client.Call(m.ctx, "download", rpc.DownloadParams{
 				TeamID:   teamID,
 				URL:      dlURL,
-				Filename: name,
+				Filename: fname,
 			}, &res); err != nil {
 				return kittyPreviewMsg{err: err}
 			}
@@ -1653,31 +1806,39 @@ func (m *Model) selectedMessage() *store.Message {
 }
 
 func (m *Model) openSelectedMediaCmd(msg store.Message) tea.Cmd {
-	links := ExtractLinks(msg.Text)
-	if len(links) > 0 {
-		return func() tea.Msg {
-			err := rex.Open(links[0])
-			return actionResultMsg{status: "Opened " + links[0], err: err}
-		}
-	}
 	if len(msg.Files) > 0 && m.activeChan != nil {
 		f := msg.Files[0]
 		dlURL := f.URLPrivateDownload
 		if dlURL == "" {
 			dlURL = f.URLPrivate
 		}
-		teamID := m.activeChan.TeamID
-		return func() tea.Msg {
-			var res rpc.DownloadResult
-			if err := m.client.Call(m.ctx, "download", rpc.DownloadParams{
-				TeamID:   teamID,
-				URL:      dlURL,
-				Filename: f.Name,
-			}, &res); err != nil {
-				return actionResultMsg{err: err}
+		if dlURL != "" {
+			teamID := m.activeChan.TeamID
+			fname := filepath.Base(f.Name)
+			if f.ID != "" {
+				fname = "full-" + f.ID + "-" + fname
 			}
-			err := rex.Open(res.Path)
-			return actionResultMsg{status: "Opened attachment " + f.Name, err: err}
+			return func() tea.Msg {
+				ctx, cancel := context.WithTimeout(m.ctx, 60*time.Second)
+				defer cancel()
+				var res rpc.DownloadResult
+				if err := m.client.Call(ctx, "download", rpc.DownloadParams{
+					TeamID:   teamID,
+					URL:      dlURL,
+					Filename: fname,
+				}, &res); err != nil {
+					return actionResultMsg{err: err}
+				}
+				err := rex.Open(res.Path)
+				return actionResultMsg{status: "Opened " + f.Name + " (" + res.Path + ")", err: err}
+			}
+		}
+	}
+	links := ExtractLinks(msg.Text)
+	if len(links) > 0 {
+		return func() tea.Msg {
+			err := rex.Open(links[0])
+			return actionResultMsg{status: "Opened " + links[0], err: err}
 		}
 	}
 	return func() tea.Msg {
@@ -1850,8 +2011,12 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case modalImagePreview:
 		if key == "o" && m.previewPath != "" {
-			_ = rex.Open(m.previewPath)
-			m.statusLine = "Opened " + m.previewName + " via rex open"
+			if err := rex.Open(m.previewPath); err != nil {
+				m.errLine = err.Error()
+			} else {
+				m.errLine = ""
+				m.statusLine = "Opened " + m.previewName + " (" + m.previewPath + ")"
+			}
 			m.modal = modalNone
 			return m, nil
 		}
@@ -2178,8 +2343,12 @@ func (m *Model) footerText() string {
 	if !m.unreadsOnly {
 		modeLabel = "unreads"
 	}
-	return fmt.Sprintf("%s %s · %s jump · %s reply · %s thread · %s read · %s mute · %s react · %s help",
-		k("u"), modeLabel, k("Ctrl+K"), k("i"), k("t"), k("m"), k("M"), k("+"), k("?"))
+	prefix := ""
+	if m.latestVersion != "" {
+		prefix = m.styles.badgeUnread.Render("⬆ "+m.latestVersion+" available") + " (" + k("U") + " update) · "
+	}
+	return fmt.Sprintf("%s%s %s · %s jump · %s reply · %s thread · %s read · %s mute · %s react · %s help",
+		prefix, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("t"), k("m"), k("M"), k("+"), k("?"))
 }
 
 func (m *Model) renderSidebar(w, h int) string {
@@ -2350,6 +2519,65 @@ func inlineImageKey(f store.FileAttachment) string {
 		return f.ID
 	}
 	return BestImageDownloadURL(f)
+}
+
+func (m *Model) messageAvatarURL(msg store.Message) string {
+	if msg.AvatarURL != "" {
+		return msg.AvatarURL
+	}
+	if msg.UserID != "" {
+		if u, ok := m.userByID[msg.UserID]; ok && u.AvatarURL != "" {
+			return u.AvatarURL
+		}
+	}
+	return ""
+}
+
+func (m *Model) queueAvatarsCmd(teamID string, msgs []store.Message) tea.Cmd {
+	if len(msgs) == 0 {
+		return nil
+	}
+	var cmds []tea.Cmd
+	seen := make(map[string]bool)
+	// Walk newest-first so visible senders load first.
+	for i := len(msgs) - 1; i >= 0; i-- {
+		u := m.messageAvatarURL(msgs[i])
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		if existing, ok := m.avatars[u]; ok && (existing.loading || existing.img != nil || existing.err != nil) {
+			continue
+		}
+		m.avatars[u] = &avatarState{loading: true}
+		tID := teamID
+		avatarURL := u
+		fname := AvatarCacheFilename(avatarURL)
+		cmds = append(cmds, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
+			defer cancel()
+			var res rpc.DownloadResult
+			if err := m.client.Call(ctx, "download", rpc.DownloadParams{
+				TeamID:   tID,
+				URL:      avatarURL,
+				Filename: fname,
+			}, &res); err != nil {
+				return avatarReadyMsg{url: avatarURL, err: err}
+			}
+			img, err := PrepareAvatarImage(res.Path)
+			if err != nil {
+				return avatarReadyMsg{url: avatarURL, err: err}
+			}
+			return avatarReadyMsg{url: avatarURL, img: img}
+		})
+		if len(cmds) >= 24 {
+			break
+		}
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) queueMessageCustomEmojisCmd(teamID string, msgs []store.Message) tea.Cmd {
@@ -2630,12 +2858,14 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			msgIdx         int
 			dividers       []string
 			body           string
+			avatarURL      string
 			hasThreadReply bool
 			slots          map[string]imgSlot
 		}
 
 		entries := make([]renderedEntry, 0, len(msgs))
 		var prevAuthor string
+		var prevAvatar string
 		var prevTime time.Time
 		var prevDay string
 		unreadShown := false
@@ -2673,13 +2903,24 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 				author = "Slack"
 			}
 
-			grouped := author == prevAuthor && !t.IsZero() && !prevTime.IsZero() && t.Sub(prevTime) < 5*time.Minute
+			avURL := m.messageAvatarURL(msg)
+			grouped := author == prevAuthor && avURL == prevAvatar && !t.IsZero() && !prevTime.IsZero() && t.Sub(prevTime) < 5*time.Minute
 			prevAuthor = author
+			prevAvatar = avURL
 			prevTime = t
 
 			var msgBuf strings.Builder
+			entryAvatarURL := ""
 			if !grouped {
-				header := m.styles.authorStyle(author).Render(author) + "  " + m.styles.timestamp.Render(FormatSlackTS(msg.TS))
+				headerPrefix := ""
+				if avURL != "" {
+					if st := m.avatars[avURL]; st == nil || st.err == nil {
+						// Reserve 2 cells for the square Kitty avatar + 1 space gap so text never shifts on load.
+						headerPrefix = "   "
+						entryAvatarURL = avURL
+					}
+				}
+				header := headerPrefix + m.styles.authorStyle(author).Render(author) + "  " + m.styles.timestamp.Render(FormatSlackTS(msg.TS))
 				if msg.EditedTS != "" {
 					header += " " + m.styles.subtle.Render("(edited)")
 				}
@@ -2731,6 +2972,7 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 				msgIdx:         i,
 				dividers:       divs,
 				body:           m.styles.msgNormal.Render(msgBuf.String()),
+				avatarURL:      entryAvatarURL,
 				hasThreadReply: msg.ReplyCount > 0 && msg.ThreadTS == msg.TS,
 				slots:          slots,
 			})
@@ -2753,6 +2995,9 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 					line:         l,
 					msgIdx:       e.msgIdx,
 					isThreadHint: isHint,
+				}
+				if pi == 0 && e.avatarURL != "" {
+					fm.avatarURL = e.avatarURL
 				}
 				if len(e.slots) > 0 && strings.Contains(l, "\x00IMG:") {
 					for tok, sl := range e.slots {
@@ -2877,6 +3122,20 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			}
 		}
 		allLines = append(allLines, line)
+		if fm.avatarURL != "" {
+			if av := m.avatars[fm.avatarURL]; av != nil && av.img != nil {
+				clipCopy := clipRect
+				m.frameImages = append(m.frameImages, tea.Image{
+					Image:  av.img,
+					Key:    "avatar:" + fm.avatarURL,
+					X:      originX + 4,
+					Y:      baseY + row,
+					Width:  2,
+					Height: 1,
+					Clip:   &clipCopy,
+				})
+			}
+		}
 		if fm.imgKey != "" && !seenImg[fm.imgKey] {
 			seenImg[fm.imgKey] = true
 			if st := m.inlineImages[fm.imgKey]; st != nil && st.img != nil {
@@ -3091,7 +3350,8 @@ func (m *Model) renderModal() string {
 			"  M              Mute / unmute channel (syncs to Slack & hides from Unreads)",
 			"  p / f          Pop out to Rex Tab (`p`) or Floating Pane (`f`)",
 			"  [              Toggle sidebar    |   w   Cycle workspace",
-			"  r              Refresh history   |   q   Quit",
+			"  r              Refresh history   |   U   Update to latest release",
+			"  q              Quit",
 			"",
 			m.styles.subtle.Render("Press Esc or click to close"),
 		}, "\n")

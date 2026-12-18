@@ -142,16 +142,19 @@ func (s *Stream) connectOnce(ctx context.Context) error {
 
 func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 	var envelope struct {
-		Type       string `json:"type"`
-		Subtype    string `json:"subtype"`
-		Channel    string `json:"channel"`
-		TS         string `json:"ts"`
-		ThreadTS   string `json:"thread_ts"`
-		User       string `json:"user"`
-		BotID      string `json:"bot_id"`
-		Username   string `json:"username"`
-		BotProfile *struct {
-			Name string `json:"name"`
+		Type        string          `json:"type"`
+		Subtype     string          `json:"subtype"`
+		Channel     string          `json:"channel"`
+		TS          string          `json:"ts"`
+		ThreadTS    string          `json:"thread_ts"`
+		User        string          `json:"user"`
+		BotID       string          `json:"bot_id"`
+		Username    string          `json:"username"`
+		UserProfile *rawUserProfile `json:"user_profile"`
+		Icons       *rawIcons       `json:"icons"`
+		BotProfile  *struct {
+			Name  string    `json:"name"`
+			Icons *rawIcons `json:"icons"`
 		} `json:"bot_profile"`
 		Text      string          `json:"text"`
 		Reaction  string          `json:"reaction"`
@@ -211,6 +214,16 @@ func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 			if username == "" && envelope.BotProfile != nil && envelope.BotProfile.Name != "" {
 				username = envelope.BotProfile.Name
 			}
+			if username == "" && envelope.UserProfile != nil {
+				username = envelope.UserProfile.bestName()
+			}
+			avatarURL := envelope.Icons.bestURL()
+			if avatarURL == "" && envelope.BotProfile != nil {
+				avatarURL = envelope.BotProfile.Icons.bestURL()
+			}
+			if avatarURL == "" && envelope.UserProfile != nil {
+				avatarURL = envelope.UserProfile.bestAvatar()
+			}
 			msg := store.Message{
 				TeamID:      teamID,
 				ChannelID:   envelope.Channel,
@@ -219,6 +232,7 @@ func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 				UserID:      envelope.User,
 				BotID:       envelope.BotID,
 				Username:    username,
+				AvatarURL:   avatarURL,
 				Text:        envelope.Text,
 				Subtype:     envelope.Subtype,
 				Files:       envelope.Files,

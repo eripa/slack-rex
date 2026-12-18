@@ -84,3 +84,117 @@ func TestStoreInboxSearchAndDrafts(t *testing.T) {
 		t.Fatalf("ListDrafts: %+v err=%v", drafts, err)
 	}
 }
+
+func TestMessageAvatarURLPersistenceAndFallback(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "avatars.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertUsers([]User{
+		{TeamID: "T1", ID: "U1", Name: "alice", DisplayName: "Alice", AvatarURL: "https://avatars.slack-edge.com/alice_72.png"},
+	}); err != nil {
+		t.Fatalf("UpsertUsers: %v", err)
+	}
+
+	// Human message inherits users.avatar_url on read.
+	if err := st.UpsertMessage(Message{
+		TeamID: "T1", ChannelID: "C1", TS: "1700000100.000100",
+		UserID: "U1", Text: "hello",
+	}); err != nil {
+		t.Fatalf("UpsertMessage human: %v", err)
+	}
+	// Bot/app message keeps its own avatar_url (even across updates with empty avatar_url).
+	if err := st.UpsertMessage(Message{
+		TeamID: "T1", ChannelID: "C1", TS: "1700000200.000100",
+		BotID: "B1", Username: "GitHub", AvatarURL: "https://avatars.slack-edge.com/github_72.png", Text: "PR merged",
+	}); err != nil {
+		t.Fatalf("UpsertMessage bot: %v", err)
+	}
+	if err := st.UpsertMessage(Message{
+		TeamID: "T1", ChannelID: "C1", TS: "1700000200.000100",
+		BotID: "B1", Username: "GitHub", Text: "PR merged (edited)",
+	}); err != nil {
+		t.Fatalf("UpsertMessage bot update: %v", err)
+	}
+
+	msgs, err := st.ListMessages("T1", "C1", 10)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("ListMessages: %+v err=%v", msgs, err)
+	}
+	if msgs[0].AvatarURL != "https://avatars.slack-edge.com/alice_72.png" {
+		t.Fatalf("human message AvatarURL = %q, want alice_72.png", msgs[0].AvatarURL)
+	}
+	if msgs[1].AvatarURL != "https://avatars.slack-edge.com/github_72.png" {
+		t.Fatalf("bot message AvatarURL = %q, want github_72.png", msgs[1].AvatarURL)
+	}
+
+	missing, err := st.MissingUserIDs("T1", []string{"U1", "U_EXT1", "U_EXT1", "W_EXT2"})
+	if err != nil {
+		t.Fatalf("MissingUserIDs: %v", err)
+	}
+	if len(missing) != 2 || missing[0] != "U_EXT1" || missing[1] != "W_EXT2" {
+		t.Fatalf("unexpected MissingUserIDs: %v", missing)
+	}
+}
+
+func TestMPIMDisplayNamesAndCloudSnapshotRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "src.db"))
+	if err != nil {
+		t.Fatalf("Open src: %v", err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertWorkspace(Workspace{TeamID: "T1", Name: "Acme", UserID: "U_ME", UserName: "bob"})
+	_ = st.UpsertUsers([]User{
+		{TeamID: "T1", ID: "U_ME", Name: "bob", RealName: "Bob Smith"},
+		{TeamID: "T1", ID: "U_A", Name: "alice", RealName: "Alice Johnson"},
+		{TeamID: "T1", ID: "U_C", Name: "carol.lee", RealName: "Carol Lee"},
+	})
+	_ = st.UpsertChannels([]Channel{
+		{TeamID: "T1", ID: "G1", Name: "mpdm-alice--bob--carol.lee-1", Kind: "mpim"},
+		{TeamID: "T1", ID: "D_SYS", Kind: "dm", DMUserID: "USLACK"},
+	})
+	_ = st.UpsertMessage(Message{TeamID: "T1", ChannelID: "G1", TS: "1700001000.000100", UserID: "U_A", Text: "cloud snapshot search token"})
+	_, _ = st.UpsertDraft(Draft{TeamID: "T1", ChannelID: "G1", Text: "Saved draft"})
+
+	chans, err := st.ListChannels("T1")
+	if err != nil {
+		t.Fatalf("ListChannels: %v", err)
+	}
+	byID := map[string]string{}
+	for _, c := range chans {
+		byID[c.ID] = c.DisplayName
+	}
+	if byID["G1"] != "Alice, Carol Lee" {
+		t.Fatalf("MPIM DisplayName = %q, want %q", byID["G1"], "Alice, Carol Lee")
+	}
+	if byID["D_SYS"] != "@Slack" {
+		t.Fatalf("USLACK DM DisplayName = %q, want @Slack", byID["D_SYS"])
+	}
+
+	// Snapshot via VACUUM INTO and merge into a brand new SQLite DB.
+	snapPath := filepath.Join(dir, "cloud", "cache-snapshot.db")
+	if err := st.SnapshotTo(snapPath); err != nil {
+		t.Fatalf("SnapshotTo: %v", err)
+	}
+	dst, err := Open(filepath.Join(dir, "dst.db"))
+	if err != nil {
+		t.Fatalf("Open dst: %v", err)
+	}
+	defer dst.Close()
+
+	stats, err := dst.ImportSnapshot(snapPath)
+	if err != nil {
+		t.Fatalf("ImportSnapshot: %v", err)
+	}
+	if stats.Messages != 1 || stats.Drafts != 1 {
+		t.Fatalf("unexpected SyncStats: %+v", stats)
+	}
+	hits, err := dst.SearchLocal("T1", "snapshot", 10)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("expected FTS5 search hit after snapshot import, got %+v err=%v", hits, err)
+	}
+}

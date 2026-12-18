@@ -2,9 +2,12 @@ package tui
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
@@ -166,6 +169,81 @@ func DecodeImageFile(path string) (image.Image, int, int, error) {
 		}
 	}
 	return nil, 0, 0, errors.New("unsupported image format")
+}
+
+// AvatarCacheFilename builds a deterministic local cache filename for an avatar URL.
+func AvatarCacheFilename(avatarURL string) string {
+	sum := sha256.Sum256([]byte(avatarURL))
+	ext := ".img"
+	if u, err := url.Parse(avatarURL); err == nil {
+		if e := strings.ToLower(filepath.Ext(u.Path)); len(e) >= 2 && len(e) <= 5 {
+			ext = e
+		}
+	}
+	return "avatar-" + hex.EncodeToString(sum[:8]) + ext
+}
+
+// PrepareAvatarImage decodes a sender avatar image, center-crops it to a square,
+// and applies an anti-aliased rounded-square alpha mask matching Slack's avatar style.
+func PrepareAvatarImage(path string) (image.Image, error) {
+	src, w, h, err := DecodeImageFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if w <= 0 || h <= 0 {
+		return nil, errors.New("empty avatar image")
+	}
+	b := src.Bounds()
+	side := w
+	if h < side {
+		side = h
+	}
+	offX := b.Min.X + (w-side)/2
+	offY := b.Min.Y + (h-side)/2
+
+	dst := image.NewNRGBA(image.Rect(0, 0, side, side))
+	radius := float64(side) * 0.22
+	for y := 0; y < side; y++ {
+		for x := 0; x < side; x++ {
+			c := color.NRGBAModel.Convert(src.At(offX+x, offY+y)).(color.NRGBA)
+			if radius >= 1 {
+				if cov := roundedCornerCoverage(float64(x)+0.5, float64(y)+0.5, float64(side), radius); cov < 1 {
+					if cov <= 0 {
+						c.A = 0
+					} else {
+						c.A = uint8(math.Round(float64(c.A) * cov))
+					}
+				}
+			}
+			dst.SetNRGBA(x, y, c)
+		}
+	}
+	return dst, nil
+}
+
+func roundedCornerCoverage(px, py, size, r float64) float64 {
+	var dx, dy float64
+	if px < r {
+		dx = r - px
+	} else if px > size-r {
+		dx = px - (size - r)
+	}
+	if py < r {
+		dy = r - py
+	} else if py > size-r {
+		dy = py - (size - r)
+	}
+	if dx == 0 || dy == 0 {
+		return 1
+	}
+	dist := math.Hypot(dx, dy)
+	if dist <= r-0.5 {
+		return 1
+	}
+	if dist >= r+0.5 {
+		return 0
+	}
+	return r + 0.5 - dist
 }
 
 // RenderImageFileKitty loads a local PNG/JPEG/GIF file and converts it to a

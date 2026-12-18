@@ -161,8 +161,8 @@ func NewStatusTracker(w io.Writer) *StatusTracker {
 	}
 }
 
-// Sync updates Rex's OSC 7501 records for high-signal items (mentions, DMs, drafts, and auth errors).
-// Non-mention public channel unreads are intentionally excluded from `blocked` to prevent notification noise.
+// Sync updates Rex's OSC 7501 records for mentions, DMs, drafts, auth errors, and an
+// aggregated summary pill for unmuted unread channels so the Rex session pill reflects all unreads.
 func (t *StatusTracker) Sync(items []store.InboxItem, workspaces []rpc.WorkspaceStatus) {
 	if t == nil || t.w == nil {
 		return
@@ -184,27 +184,64 @@ func (t *StatusTracker) Sync(items []store.InboxItem, workspaces []rpc.Workspace
 	}
 
 	attentionCount := 0
+	unreadChanCount := 0
+	unreadMsgTotal := 0
+	draftCount := 0
+	var unreadNames []string
+
 	for _, it := range items {
-		if it.Priority != "mention" && it.Priority != "dm" {
+		if it.IsMuted && it.MentionCount == 0 && it.DraftText == "" {
 			continue
 		}
-		if it.IsMuted && it.MentionCount == 0 {
-			continue
+		switch it.Priority {
+		case "mention", "dm":
+			attentionCount++
+			id := SanitizeID(it.Priority, it.TeamID, it.ChannelID)
+			msg := it.Preview
+			if it.Author != "" && it.Kind != "dm" {
+				msg = it.Author + ": " + msg
+			}
+			if msg == "" {
+				msg = fmt.Sprintf("%d unread", it.UnreadCount)
+			}
+			title := it.ChannelName
+			if it.MentionCount > 0 {
+				title = fmt.Sprintf("%s (@%d)", it.ChannelName, it.MentionCount)
+			} else if it.UnreadCount > 1 {
+				title = fmt.Sprintf("%s (%d)", it.ChannelName, it.UnreadCount)
+			}
+			next[id] = EncodeStatus(StatusReport{
+				State: StateBlocked,
+				Kind:  KindQuestion,
+				ID:    id,
+				App:   "slack",
+				Title: title,
+				Msg:   msg,
+			})
+		case "draft":
+			draftCount++
+		default:
+			if it.UnreadCount > 0 {
+				unreadChanCount++
+				unreadMsgTotal += it.UnreadCount
+				if it.ChannelName != "" {
+					unreadNames = append(unreadNames, it.ChannelName)
+				}
+			}
 		}
-		attentionCount++
-		id := SanitizeID(it.Priority, it.TeamID, it.ChannelID)
-		msg := it.Preview
-		if it.Author != "" && it.Kind != "dm" {
-			msg = it.Author + ": " + msg
+	}
+
+	if unreadChanCount > 0 {
+		id := SanitizeID("unread", "channels")
+		title := fmt.Sprintf("%d unread", unreadChanCount)
+		if unreadMsgTotal > unreadChanCount {
+			title = fmt.Sprintf("%d unread (%d msgs)", unreadChanCount, unreadMsgTotal)
 		}
-		if msg == "" {
-			msg = fmt.Sprintf("%d unread", it.UnreadCount)
-		}
-		title := it.ChannelName
-		if it.MentionCount > 0 {
-			title = fmt.Sprintf("%s (@%d)", it.ChannelName, it.MentionCount)
-		} else if it.UnreadCount > 1 {
-			title = fmt.Sprintf("%s (%d)", it.ChannelName, it.UnreadCount)
+		previewNames := unreadNames
+		extra := ""
+		if len(previewNames) > 3 {
+			extra = fmt.Sprintf(" +%d more", len(previewNames)-3)
+			previewNames = previewNames[:3]
 		}
 		next[id] = EncodeStatus(StatusReport{
 			State: StateBlocked,
@@ -212,7 +249,23 @@ func (t *StatusTracker) Sync(items []store.InboxItem, workspaces []rpc.Workspace
 			ID:    id,
 			App:   "slack",
 			Title: title,
-			Msg:   msg,
+			Msg:   strings.Join(previewNames, ", ") + extra,
+		})
+	}
+
+	if draftCount > 0 {
+		id := SanitizeID("drafts", "pending")
+		label := "1 draft"
+		if draftCount > 1 {
+			label = fmt.Sprintf("%d drafts", draftCount)
+		}
+		next[id] = EncodeStatus(StatusReport{
+			State: StateBlocked,
+			Kind:  KindQuestion,
+			ID:    id,
+			App:   "slack",
+			Title: label,
+			Msg:   "Staged Slack reply waiting for review",
 		})
 	}
 
@@ -231,10 +284,20 @@ func (t *StatusTracker) Sync(items []store.InboxItem, workspaces []rpc.Workspace
 	}
 	t.active = next
 
-	// Update root record so Rex shows Slack as active/idle cleanly.
-	rootMsg := "Inbox zero"
+	// Update root record so Rex shows Slack's live summary cleanly.
+	var summaryParts []string
 	if attentionCount > 0 {
-		rootMsg = fmt.Sprintf("%d conversation(s) waiting", attentionCount)
+		summaryParts = append(summaryParts, fmt.Sprintf("%d DM/mention", attentionCount))
+	}
+	if unreadChanCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d unread", unreadChanCount))
+	}
+	if draftCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d draft", draftCount))
+	}
+	rootMsg := "Inbox zero"
+	if len(summaryParts) > 0 {
+		rootMsg = strings.Join(summaryParts, " · ")
 	}
 	rootSeq := EncodeStatus(StatusReport{
 		State: StateIdle,

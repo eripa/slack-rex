@@ -5,16 +5,54 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // Config holds non-secret user configuration persisted on disk.
 type Config struct {
-	DefaultTeamID     string   `json:"default_team_id,omitempty"`
-	NotifyDMs         bool     `json:"notify_dms"`
-	NotifyMentions    bool     `json:"notify_mentions"`
-	NotifyThreads     bool     `json:"notify_threads"`
-	MutedChannels     []string `json:"muted_channels,omitempty"`
-	MarkReadDebounceS int      `json:"mark_read_debounce_s"`
+	DefaultTeamID      string   `json:"default_team_id,omitempty"`
+	NotifyDMs          bool     `json:"notify_dms"`
+	NotifyMentions     bool     `json:"notify_mentions"`
+	NotifyThreads      bool     `json:"notify_threads"`
+	MutedChannels      []string `json:"muted_channels,omitempty"`
+	MarkReadDebounceS  int      `json:"mark_read_debounce_s"`
+	AutoUpdate         bool     `json:"auto_update,omitempty"`
+	CloudSyncDir       string   `json:"cloud_sync_dir,omitempty"`
+	CloudSyncIntervalM int      `json:"cloud_sync_interval_m,omitempty"`
+}
+
+// DetectICloudDir returns the default iCloud Drive sync folder for slack-rex on macOS, if iCloud Drive is present.
+func DetectICloudDir() (string, bool) {
+	if runtime.GOOS != "darwin" {
+		return "", false
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", false
+	}
+	root := filepath.Join(home, "Library", "Mobile Documents", "com~apple~CloudDocs")
+	if info, err := os.Stat(root); err == nil && info.IsDir() {
+		return filepath.Join(root, "slack-rex"), true
+	}
+	return "", false
+}
+
+// DetectGoogleDriveDir returns the default Google Drive sync folder for slack-rex on macOS, if Google Drive is mounted.
+func DetectGoogleDriveDir() (string, bool) {
+	if runtime.GOOS != "darwin" {
+		return "", false
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", false
+	}
+	matches, _ := filepath.Glob(filepath.Join(home, "Library", "CloudStorage", "GoogleDrive-*", "My Drive"))
+	for _, m := range matches {
+		if info, err := os.Stat(m); err == nil && info.IsDir() {
+			return filepath.Join(m, "slack-rex"), true
+		}
+	}
+	return "", false
 }
 
 // DefaultConfig returns sensible defaults tuned for low-noise Rex notifications.
@@ -34,6 +72,7 @@ type Paths struct {
 	SocketPath  string
 	PIDPath     string
 	ConfigPath  string
+	LogPath     string
 	FilesDir    string
 	FallbackKey string
 }
@@ -58,6 +97,7 @@ func ResolvePaths() (Paths, error) {
 		SocketPath:  filepath.Join(base, "daemon.sock"),
 		PIDPath:     filepath.Join(base, "daemon.pid"),
 		ConfigPath:  filepath.Join(base, "config.json"),
+		LogPath:     filepath.Join(base, "daemon.log"),
 		FilesDir:    filepath.Join(base, "files"),
 		FallbackKey: filepath.Join(base, "credentials.json"),
 	}, nil

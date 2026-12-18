@@ -81,15 +81,29 @@ rex.set("resume.trust.slack_rex", {
 })
 ```
 
-### 4. Launch
+### 4. Install Background Daemon & Launch
 
 ```sh
-# Inside Rex (auto-starts the background daemon on first launch)
+# Install OS-managed daemon (launchd on macOS / systemd --user on Linux)
+# Pass --auto-update to automatically install new GitHub Releases & restart
+slack-rex service install --auto-update
+
+# Launch inside Rex
 rex new slack -- slack-rex
 
 # Or directly in Ghostty / Kitty / any modern terminal
 slack-rex
 ```
+
+### Live Updates
+
+```sh
+slack-rex update --check    # Check for a newer GitHub Release
+slack-rex update            # Verify SHA-256, atomically swap binary, and restart daemon
+slack-rex service status    # Check launchd / systemd daemon status
+```
+
+Open TUI sessions automatically reconnect when the daemon restarts (and you can press `U` inside the TUI to update on demand).
 
 ---
 
@@ -113,17 +127,18 @@ slack-rex
 | `e` / `d` | Edit or delete selected message |
 | `/` | Search local SQLite FTS5 cache (`Ctrl+R` toggles Slack remote search) |
 | `p` / `f` | Pop out active channel/thread to a Rex **Tab** (`p`) or **Floating Pane** (`f`) |
-| `[` / `w` / `r` | Toggle sidebar (`[`) · Cycle workspace (`w`) · Refresh history (`r`) |
+| `[` / `w` / `r` / `U` | Toggle sidebar (`[`) · Cycle workspace (`w`) · Refresh (`r`) · Live update (`U`) |
 | `?` / `q` | Help modal (`?`) · Quit with confirmation dialog (`q`) |
 
 ### Global Rex Shortcuts (from *any* Rex pane)
 
 | Shortcut | Action |
 |---|---|
+| `Alt+Cmd+L` | **Open Slack Session** — jump to your dedicated `Slack` session in Rex (or create it if closed) |
 | `Alt+Cmd+S` | **Triage & Quick Reply** — pick an unread DM/mention in `rex.ui.pick`, reply immediately in `rex.ui.input` |
 | `Alt+Cmd+K` | **Floating Slack** — summon/toggle a floating Slack overlay pane |
 | `Alt+Cmd+O` | **Quick Jump** — pick any channel/DM and pop it out as a focused pane |
-| `Alt+Cmd+M` | **Mark Read** — clear unreads from the Command Palette |
+| `Alt+Cmd+M` | **Send Message** — pick any channel/DM and send from the Command Palette |
 
 ---
 
