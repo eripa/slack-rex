@@ -198,3 +198,56 @@ func TestMPIMDisplayNamesAndCloudSnapshotRoundTrip(t *testing.T) {
 		t.Fatalf("expected FTS5 search hit after snapshot import, got %+v err=%v", hits, err)
 	}
 }
+
+func TestUnreadThreadsLifecycleAndInbox(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "threads.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertWorkspace(Workspace{TeamID: "T1", Name: "Acme", UserID: "U_ME"})
+	_ = st.UpsertChannels([]Channel{
+		{TeamID: "T1", ID: "C1", Name: "engineering", Kind: "channel"},
+		{TeamID: "T1", ID: "C_MUTED", Name: "noisy", Kind: "channel", IsMuted: true},
+	})
+	_ = st.UpsertMessage(Message{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", UserID: "U_ME", Text: "Parent thread message"})
+
+	if !st.UserParticipatesInThread("T1", "C1", "1700001000.000100", "U_ME") {
+		t.Fatalf("expected author of parent message to participate in thread")
+	}
+	if st.UserParticipatesInThread("T1", "C1", "1700009999.000100", "U_ME") {
+		t.Fatalf("expected unrelated thread to report non-participation")
+	}
+
+	if err := st.IncrementUnreadThread("T1", "C1", "1700001000.000100", "1700002000.000100", "Here is a reply", true); err != nil {
+		t.Fatalf("IncrementUnreadThread: %v", err)
+	}
+	if err := st.IncrementUnreadThread("T1", "C_MUTED", "1700003000.000100", "1700003500.000100", "Muted reply", false); err != nil {
+		t.Fatalf("IncrementUnreadThread muted: %v", err)
+	}
+
+	list, err := st.ListUnreadThreads("T1", false)
+	if err != nil {
+		t.Fatalf("ListUnreadThreads: %v", err)
+	}
+	if len(list) != 1 || list[0].ChannelName != "#engineering" || list[0].RootText != "Parent thread message" || list[0].MentionCount != 1 {
+		t.Fatalf("unexpected ListUnreadThreads: %+v", list)
+	}
+
+	inbox, err := st.Inbox("T1", false)
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if len(inbox) != 1 || inbox[0].Kind != "thread" || inbox[0].ThreadTS != "1700001000.000100" {
+		t.Fatalf("expected unread thread in Inbox, got %+v", inbox)
+	}
+
+	if err := st.MarkThreadRead("T1", "C1", "1700001000.000100", "1700002000.000100"); err != nil {
+		t.Fatalf("MarkThreadRead: %v", err)
+	}
+	listAfter, _ := st.ListUnreadThreads("T1", false)
+	if len(listAfter) != 0 {
+		t.Fatalf("expected 0 unread threads after MarkThreadRead, got %+v", listAfter)
+	}
+}

@@ -214,3 +214,62 @@ func TestExternalUserProfileAndGetUserInfo(t *testing.T) {
 		t.Fatalf("unexpected GetUserInfo user: %+v", u)
 	}
 }
+
+func TestParseThreadsViewPayload(t *testing.T) {
+	// Shape 1: top-level threads array with root_msg + unread_replies.
+	arrPayload := json.RawMessage(`[
+		{
+			"channel": "C1",
+			"root_msg": {
+				"ts": "1700001000.000100",
+				"user": "U1",
+				"text": "Deploy checklist for v2",
+				"last_read": "1700001000.000100",
+				"latest_reply": "1700002000.000100",
+				"mention_count": 1
+			},
+			"unread_replies": [
+				{"ts": "1700001500.000100", "user": "U2", "text": "Looking good"},
+				{"ts": "1700002000.000100", "user": "U3", "text": "<@U1> ready to merge"}
+			]
+		},
+		{
+			"channel": "C2",
+			"root_msg": {
+				"ts": "1700000500.000100",
+				"user": "U2",
+				"text": "Already caught up",
+				"last_read": "1700000900.000100",
+				"latest_reply": "1700000900.000100"
+			}
+		}
+	]`)
+	got := parseThreadsViewPayload("T1", arrPayload)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 unread thread (skipping read thread), got %+v", got)
+	}
+	if got[0].ChannelID != "C1" || got[0].ThreadTS != "1700001000.000100" || got[0].UnreadCount != 2 || got[0].MentionCount != 1 {
+		t.Fatalf("unexpected parsed thread: %+v", got[0])
+	}
+	if got[0].RootText != "Deploy checklist for v2" || got[0].LatestText != "<@U1> ready to merge" {
+		t.Fatalf("unexpected snippets: %+v", got[0])
+	}
+
+	// Shape 2: wrapper object { "items": [...] } with root + channel_id.
+	objPayload := json.RawMessage(`{
+		"has_unreads": true,
+		"items": [
+			{
+				"channel_id": "C9",
+				"thread_ts": "1700003000.000100",
+				"last_read": "1700003000.000100",
+				"latest_reply": "1700003500.000100",
+				"root": {"ts": "1700003000.000100", "user": "U4", "text": "API rate limit question"}
+			}
+		]
+	}`)
+	got2 := parseThreadsViewPayload("T1", objPayload)
+	if len(got2) != 1 || got2[0].ChannelID != "C9" || got2[0].UnreadCount != 1 || got2[0].RootText != "API rate limit question" {
+		t.Fatalf("unexpected wrapper parsed thread: %+v", got2)
+	}
+}

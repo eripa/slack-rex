@@ -50,6 +50,7 @@ type Daemon struct {
 	workspaces    map[string]*workspaceRuntime
 	markQueue     map[string]*pendingMark
 	missingUsers  map[string]time.Time
+	presence      map[string]string // teamID+"/"+userID -> "active" | "away"
 	latestVersion string
 	updateURL     string
 	stopFn        context.CancelFunc
@@ -65,6 +66,7 @@ func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.
 		workspaces:   make(map[string]*workspaceRuntime),
 		markQueue:    make(map[string]*pendingMark),
 		missingUsers: make(map[string]time.Time),
+		presence:     make(map[string]string),
 	}
 	d.rpcServer = rpc.NewServer(paths.SocketPath, d.handleRPC)
 	return d
@@ -281,6 +283,22 @@ func (d *Daemon) syncWorkspace(ctx context.Context, rt *workspaceRuntime) {
 		d.hydrateMissingUsers(ctx, rt.creds.TeamID, dmUserIDs)
 	}
 
+	// Mark self active and subscribe to real-time WebSocket presence for DM partners & workspace users.
+	if rt.creds.UserID != "" {
+		d.mu.Lock()
+		d.presence[rt.creds.TeamID+"/"+rt.creds.UserID] = "active"
+		d.mu.Unlock()
+	}
+	subIDs := append([]string(nil), dmUserIDs...)
+	if cachedUsers, uerr := d.store.ListUsers(rt.creds.TeamID); uerr == nil {
+		for _, u := range cachedUsers {
+			if !u.IsBot && !u.Deleted {
+				subIDs = append(subIDs, u.ID)
+			}
+		}
+	}
+	rt.stream.SubscribePresence(subIDs)
+
 	// Hydrate custom workspace emojis & aliases.
 	if emojis, err := rt.client.ListEmojis(ctx); err == nil && len(emojis) > 0 {
 		_ = d.store.UpsertEmojis(emojis)
@@ -329,6 +347,13 @@ func (d *Daemon) syncCounts(ctx context.Context, rt *workspaceRuntime) {
 	apply(counts.Channels, false)
 	apply(counts.MPIMs, true)
 	apply(counts.IMs, true)
+
+	// Sync unread subscribed threads so buried thread replies surface in the unified Unreads feed.
+	if threads, terr := rt.client.GetUnreadThreads(ctx); terr != nil {
+		log.Printf("sync threads (%s): %v", rt.creds.TeamID, terr)
+	} else {
+		_ = d.store.ReplaceUnreadThreads(rt.creds.TeamID, threads)
+	}
 }
 
 func (d *Daemon) setAuthError(teamID, msg string) {
@@ -380,10 +405,19 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 		}
 
 		selfID := d.selfUserID(ev.TeamID)
+		isThreadOnly := ev.Message.ThreadTS != "" && ev.Message.ThreadTS != ev.TS && ev.Message.Subtype != "thread_broadcast"
 		if ev.UserID != "" && ev.UserID != selfID {
 			isMention := containsMention(ev.Message.Text, selfID)
-			_ = d.store.IncrementUnread(ev.TeamID, ev.ChannelID, ev.TS, isMention)
-			d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
+			if isThreadOnly {
+				// Thread-only replies do not mark the parent channel unread — track them as unread threads instead.
+				if isMention || d.store.UserParticipatesInThread(ev.TeamID, ev.ChannelID, ev.Message.ThreadTS, selfID) {
+					_ = d.store.IncrementUnreadThread(ev.TeamID, ev.ChannelID, ev.Message.ThreadTS, ev.TS, ev.Message.Text, isMention)
+					d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
+				}
+			} else {
+				_ = d.store.IncrementUnread(ev.TeamID, ev.ChannelID, ev.TS, isMention)
+				d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
+			}
 		}
 		d.rpcServer.Broadcast(rpc.Event{
 			Type:      "message",
@@ -429,6 +463,10 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 		_ = d.store.MarkChannelRead(ev.TeamID, ev.ChannelID, ev.TS)
 		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
 
+	case "thread_marked":
+		_ = d.store.MarkThreadRead(ev.TeamID, ev.ChannelID, ev.ThreadTS, ev.TS)
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
+
 	case "typing":
 		d.rpcServer.Broadcast(rpc.Event{
 			Type:      "typing",
@@ -436,6 +474,24 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 			ChannelID: ev.ChannelID,
 			UserID:    ev.UserID,
 		})
+
+	case "presence_change":
+		changed := false
+		d.mu.Lock()
+		for _, uid := range ev.Users {
+			key := ev.TeamID + "/" + uid
+			if d.presence[key] != ev.Presence {
+				d.presence[key] = ev.Presence
+				changed = true
+			}
+		}
+		d.mu.Unlock()
+		if changed {
+			d.rpcServer.Broadcast(rpc.Event{
+				Type:   "presence_changed",
+				TeamID: ev.TeamID,
+			})
+		}
 	}
 }
 
@@ -640,9 +696,12 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			Dir    string `json:"dir,omitempty"`
 		}
 		_ = json.Unmarshal(raw, &p)
+		d.mu.RLock()
+		defaultSyncDir := d.cfg.CloudSyncDir
+		d.mu.RUnlock()
 		syncDir := p.Dir
 		if syncDir == "" {
-			syncDir = d.cfg.CloudSyncDir
+			syncDir = defaultSyncDir
 		}
 		if syncDir == "" {
 			return nil, errors.New("cloud sync directory is not configured; run `slack-rex cloud setup --icloud|--gdrive|--dir <path>`")
@@ -662,6 +721,35 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			}
 			return map[string]any{"path": snapPath, "ok": true}, nil
 		}
+
+	case "config_get":
+		d.mu.RLock()
+		cfgCopy := d.cfg
+		d.mu.RUnlock()
+		return cfgCopy, nil
+
+	case "config_set":
+		var nextCfg config.Config
+		if err := json.Unmarshal(raw, &nextCfg); err != nil {
+			return nil, err
+		}
+		if nextCfg.MarkReadDebounceS < 0 {
+			nextCfg.MarkReadDebounceS = 0
+		}
+		if nextCfg.CloudSyncIntervalM <= 0 {
+			nextCfg.CloudSyncIntervalM = 15
+		}
+		d.mu.Lock()
+		// Preserve muted channels list if caller omitted it.
+		if nextCfg.MutedChannels == nil {
+			nextCfg.MutedChannels = d.cfg.MutedChannels
+		}
+		d.cfg = nextCfg
+		d.mu.Unlock()
+		if err := config.Save(d.paths.ConfigPath, nextCfg); err != nil {
+			return nil, err
+		}
+		return nextCfg, nil
 
 	case "workspaces":
 		return d.store.ListWorkspaces()
@@ -685,6 +773,24 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		var p rpc.UsersParams
 		_ = json.Unmarshal(raw, &p)
 		return d.store.ListEmojis(p.TeamID)
+
+	case "presence":
+		var p rpc.UsersParams
+		_ = json.Unmarshal(raw, &p)
+		d.mu.RLock()
+		out := make(map[string]string, len(d.presence))
+		for k, v := range d.presence {
+			teamID, uid, ok := strings.Cut(k, "/")
+			if !ok {
+				continue
+			}
+			if p.TeamID != "" && teamID != p.TeamID {
+				continue
+			}
+			out[uid] = v
+		}
+		d.mu.RUnlock()
+		return out, nil
 
 	case "messages":
 		var p rpc.MessagesParams
@@ -835,6 +941,35 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		_ = d.store.UpdateReaction(ch.TeamID, ch.ID, p.TS, strings.Trim(p.Emoji, ":"), rt.creds.UserID, !p.Remove)
 		d.rpcServer.Broadcast(rpc.Event{Type: "reaction", TeamID: ch.TeamID, ChannelID: ch.ID, TS: p.TS})
+		return map[string]bool{"ok": true}, nil
+
+	case "unread_threads":
+		var p rpc.InboxParams
+		_ = json.Unmarshal(raw, &p)
+		return d.store.ListUnreadThreads(p.TeamID, p.IncludeMuted)
+
+	case "mark_thread_read":
+		var p rpc.MarkThreadReadParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		rt, err := d.getRuntime(ch.TeamID)
+		if err != nil {
+			return nil, err
+		}
+		readTS := p.TS
+		if readTS == "" {
+			readTS = p.ThreadTS
+		}
+		_ = d.store.MarkThreadRead(ch.TeamID, ch.ID, p.ThreadTS, readTS)
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
+		if err := rt.client.MarkThreadRead(ctx, ch.ID, p.ThreadTS, readTS); err != nil {
+			return nil, err
+		}
 		return map[string]bool{"ok": true}, nil
 
 	case "mark_read":

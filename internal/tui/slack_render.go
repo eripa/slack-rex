@@ -15,6 +15,10 @@ import (
 // (Block Kit `blocks`, `rich_text`, or `mrkdwn` `text`) plus structured `attachments`
 // with colored left borders, fields, nested blocks, and footers.
 func RenderSlackMessage(msg store.Message, users map[string]store.User, channels map[string]store.Channel, styles *themeStyles, width int) string {
+	if styles == nil {
+		def := defaultStyles()
+		styles = &def
+	}
 	if width < 20 {
 		width = 20
 	}

@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/kvkenyon/slack-rex/internal/rex"
+	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/store"
 )
 
@@ -360,5 +362,503 @@ func TestSidebarRapidMarkReadAndMuteHidesUnreads(t *testing.T) {
 	m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
 	if got := m.unreadChannelCount(); got != 0 {
 		t.Fatalf("after second m, unreadChannelCount = %d, want 0", got)
+	}
+}
+
+func TestPopoutChannelEscClosesThread(t *testing.T) {
+	// Popped-out channel (without --thread) must allow Esc to close an opened thread drawer.
+	m := NewModel(Options{SocketPath: "test", Channel: "C1"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m.threadOpen = true
+	m.threadTS = "1700000001.000100"
+	m.focus = focusThread
+
+	// h moves focus from thread -> timeline, and l moves focus back timeline -> thread.
+	m.Update(tea.KeyPressMsg{Code: 'h', Text: "h"})
+	if m.focus != focusTimeline {
+		t.Fatalf("expected h to move focus to timeline, got %v", m.focus)
+	}
+	m.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	if m.focus != focusThread {
+		t.Fatalf("expected l to move focus back to open thread, got %v", m.focus)
+	}
+
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.threadOpen || m.threadTS != "" || m.focus != focusTimeline {
+		t.Fatalf("Esc failed to close thread in popped-out channel: open=%v ts=%q focus=%v", m.threadOpen, m.threadTS, m.focus)
+	}
+
+	// Popped-out dedicated thread (--channel + --thread) stays pinned on Esc.
+	m2 := NewModel(Options{SocketPath: "test", Channel: "C1", ThreadTS: "1700000001.000100"})
+	m2.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	m2.focus = focusThread
+	m2.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if !m2.threadOpen {
+		t.Fatalf("dedicated thread popout should remain open on Esc")
+	}
+}
+
+func TestNavigationBackAndForwardFromSearchJump(t *testing.T) {
+	// Simulate being in a popped-out channel (#battery-chat), searching into #general,
+	// then pressing 'b' (Back) and 'B' (Forward).
+	m := NewModel(Options{SocketPath: "test", Channel: "C_BAT"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	bat := store.Channel{TeamID: "T1", ID: "C_BAT", DisplayName: "#battery-chat", Kind: "channel"}
+	gen := store.Channel{TeamID: "T1", ID: "C_GEN", DisplayName: "#general", Kind: "channel"}
+	m.channelByID["C_BAT"] = bat
+	m.channelByID["C_GEN"] = gen
+	m.activeChan = &bat
+	m.threadOpen = true
+	m.threadTS = "1700000001.000100"
+	m.focus = focusThread
+
+	// Open search modal and jump to a hit in #general.
+	m.modal = modalSearch
+	m.modalInput.SetValue("deploy")
+	m.searchRes = []store.Message{{TeamID: "T1", ChannelID: "C_GEN", TS: "1700000099.000100", Text: "deploy"}}
+	m.searchIdx = 0
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	// Simulate messagesLoadedMsg arriving for #general.
+	m.Update(messagesLoadedMsg{channel: gen, messages: []store.Message{{TeamID: "T1", ChannelID: "C_GEN", TS: "1700000099.000100", Text: "deploy"}}})
+	if m.activeChan == nil || m.activeChan.ID != "C_GEN" {
+		t.Fatalf("expected activeChan C_GEN after search jump, got %+v", m.activeChan)
+	}
+
+	// Press 'b' to go back to #battery-chat (restoring its open thread too!).
+	m.Update(tea.KeyPressMsg{Code: 'b', Text: "b"})
+	if m.activeChan == nil || m.activeChan.ID != "C_BAT" || !m.threadOpen || m.threadTS != "1700000001.000100" {
+		t.Fatalf("expected back to restore #battery-chat + thread, got chan=%+v threadOpen=%v ts=%q", m.activeChan, m.threadOpen, m.threadTS)
+	}
+
+	// Press 'B' to go forward back to #general.
+	m.Update(tea.KeyPressMsg{Code: 'B', Text: "B"})
+	if m.activeChan == nil || m.activeChan.ID != "C_GEN" {
+		t.Fatalf("expected forward to return to #general, got %+v", m.activeChan)
+	}
+}
+
+func TestAutoClearStatusYankSelectionAndSettings(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	ch := store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#engineering", Kind: "channel"}
+	m.channels = []store.Channel{ch}
+	m.channelByID["C1"] = ch
+	m.activeChan = &ch
+	m.userByID["U1"] = store.User{ID: "U1", DisplayName: "Alice"}
+	m.messages = []store.Message{
+		{TS: "1797520001.000100", UserID: "U1", AuthorName: "Alice", Text: "Hello <@U1> see https://example.com/pr/9"},
+	}
+	m.focus = focusTimeline
+
+	// 1. Auto-clearing status toast ignores stale sequence numbers and clears on matching seq.
+	_ = m.setStatus("First toast")
+	seq1 := m.statusSeq
+	_ = m.setStatus("Second toast")
+	seq2 := m.statusSeq
+	m.Update(clearStatusMsg{seq: seq1})
+	if m.statusLine != "Second toast" {
+		t.Fatalf("stale clearStatusMsg cleared newer toast: got %q", m.statusLine)
+	}
+	m.Update(clearStatusMsg{seq: seq2})
+	if m.statusLine != "" {
+		t.Fatalf("matching clearStatusMsg should reset statusLine, got %q", m.statusLine)
+	}
+
+	// 2. Vim yank extraction resolves mentions, links, and rich_text blocks without panicking (even with nil styles).
+	richMsg := store.Message{
+		TS:         "1797520002.000100",
+		UserID:     "U1",
+		AuthorName: "Alice",
+		Text:       "Hello <@U1> see https://example.com/pr/9",
+		Blocks: []json.RawMessage{
+			json.RawMessage(`{"type":"rich_text","elements":[{"type":"rich_text_section","elements":[{"type":"text","text":"Check "},{"type":"user","user_id":"U1"},{"type":"text","text":" "},{"type":"link","url":"https://example.com/pr/9","text":"PR #9"},{"type":"text","text":" "},{"type":"text","text":"go test","style":{"code":true}}]}]}`),
+		},
+		Attachments: []store.Attachment{
+			{AuthorName: "GitHub", Title: "PR #9", TitleLink: "https://example.com/pr/9", Footer: "repo"},
+		},
+	}
+	gotText := extractMessageCopyText(richMsg, m.userByID, m.channelByID, nil)
+	if !strings.Contains(gotText, "@Alice") || !strings.Contains(gotText, "PR #9") {
+		t.Fatalf("expected resolved @Alice and PR #9 in yanked rich_text message, got %q", gotText)
+	}
+	altText, altLabel := extractMessageAltCopyText(richMsg, m.userByID, m.channelByID, &m.styles)
+	if altText != "https://example.com/pr/9" || altLabel != "link" {
+		t.Fatalf("unexpected alt yank: text=%q label=%q", altText, altLabel)
+	}
+
+	// 3. Mouse drag selection extracts exact text and preserves highlight line widths.
+	_ = m.View()
+	targetY := -1
+	for y, line := range m.lastScreenLines {
+		if strings.Contains(ansi.Strip(line), "Hello @Alice") {
+			targetY = y
+			break
+		}
+	}
+	if targetY < 0 {
+		t.Fatalf("could not find rendered message line in screen buffer")
+	}
+	sel := textSelection{
+		active: true,
+		startX: m.timelineRect.x1 + 4,
+		startY: targetY,
+		endX:   m.timelineRect.x1 + 16,
+		endY:   targetY,
+		bounds: m.timelineRect,
+	}
+	extracted := extractSelectedText(m.lastScreenLines, sel)
+	if !strings.Contains(extracted, "Hello") {
+		t.Fatalf("expected drag selection to extract Hello, got %q", extracted)
+	}
+	highlighted := applySelectionHighlight(m.lastScreenLines, sel)
+	if ansi.StringWidth(highlighted[targetY]) != ansi.StringWidth(m.lastScreenLines[targetY]) {
+		t.Fatalf("selection highlight changed line width: %d vs %d", ansi.StringWidth(highlighted[targetY]), ansi.StringWidth(m.lastScreenLines[targetY]))
+	}
+
+	// 4. Settings screen opens via ',', toggles values, renders cleanly, and closes via Esc.
+	m.Update(tea.KeyPressMsg{Code: ',', Text: ","})
+	if m.modal != modalSettings {
+		t.Fatalf("expected modalSettings on ',', got %v", m.modal)
+	}
+	v := m.View()
+	if !strings.Contains(ansi.Strip(v.Content), "Copy on mouse drag") {
+		t.Fatalf("Settings modal missing expected entries")
+	}
+	if !m.cfg.CopyOnSelect {
+		t.Fatalf("expected CopyOnSelect default true")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.cfg.CopyOnSelect {
+		t.Fatalf("expected Enter to toggle CopyOnSelect off")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.modal != modalNone {
+		t.Fatalf("expected Esc to close Settings modal")
+	}
+}
+
+func TestSidebarPresenceAppsCollapsibleAndFuzzyFilter(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	m.unreadsOnly = false
+	m.workspaces = []rpc.WorkspaceStatus{{TeamID: "T1", TeamName: "Acme", UserID: "U_ME"}}
+	m.userByID["U_ME"] = store.User{ID: "U_ME", DisplayName: "Me"}
+	m.userByID["U_ON"] = store.User{ID: "U_ON", DisplayName: "Tyler"}
+	m.userByID["U_OFF"] = store.User{ID: "U_OFF", DisplayName: "Ian"}
+	m.userByID["U_BOT"] = store.User{ID: "U_BOT", DisplayName: "Linear", IsBot: true}
+	m.presenceByUser["U_ON"] = "active"
+	m.presenceByUser["U_OFF"] = "away"
+
+	recentTS := fmt.Sprintf("%d.000100", time.Now().Add(-2*time.Hour).Unix())
+	staleTS := fmt.Sprintf("%d.000100", time.Now().Add(-60*24*time.Hour).Unix())
+	m.channels = []store.Channel{
+		{TeamID: "T1", ID: "C1", DisplayName: "#engineering-internal", Kind: "channel", LatestTS: recentTS},
+		{TeamID: "T1", ID: "C2", DisplayName: "#office-move", Kind: "private", IsPrivate: true, LatestTS: recentTS},
+		{TeamID: "T1", ID: "C_OLD", DisplayName: "#ancient-project", Kind: "channel", LatestTS: staleTS},
+		{TeamID: "T1", ID: "D_OFF", DisplayName: "@Ian", Kind: "dm", DMUserID: "U_OFF", LatestTS: recentTS},
+		{TeamID: "T1", ID: "D_ON", DisplayName: "@Tyler", Kind: "dm", DMUserID: "U_ON", LatestTS: recentTS},
+		{TeamID: "T1", ID: "D_BOT", DisplayName: "@Linear", Kind: "dm", DMUserID: "U_BOT", LatestTS: recentTS},
+		{TeamID: "T1", ID: "G1", DisplayName: "Josh, Tyler", Kind: "mpim", LatestTS: recentTS},
+		{TeamID: "T1", ID: "G_OLD", DisplayName: "Old, Group", Kind: "mpim"},
+	}
+	m.activeChan = &m.channels[0]
+	m.focus = focusSidebar
+	m.rebuildSidebarRows()
+
+	v := m.View()
+	plain := ansi.Strip(v.Content)
+	if strings.Contains(plain, "Filter conversations") {
+		t.Fatalf("filter bar should stay hidden until '/' is pressed:\n%s", plain)
+	}
+	if !strings.Contains(plain, "Acme") || !strings.Contains(plain, "APPS") || !strings.Contains(plain, "DIRECT MESSAGES") {
+		t.Fatalf("expected organized workspace header, DIRECT MESSAGES, and APPS sections:\n%s", plain)
+	}
+	if strings.Contains(plain, "#ancient-project") || strings.Contains(plain, "Old, Group") {
+		t.Fatalf("stale 30d+ conversations should be tucked in collapsed OLDER section by default:\n%s", plain)
+	}
+	if !strings.Contains(plain, "▸ OLDER (30d+) (2)") {
+		t.Fatalf("expected collapsed OLDER (30d+) (2) section:\n%s", plain)
+	}
+	if !strings.Contains(plain, "● Tyler") || !strings.Contains(plain, "○ Ian") {
+		t.Fatalf("expected online (●) and away (○) presence dots:\n%s", plain)
+	}
+	if !strings.Contains(plain, "● 1") {
+		t.Fatalf("expected online count in DIRECT MESSAGES header:\n%s", plain)
+	}
+	// Online Tyler must appear before away Ian.
+	if strings.Index(plain, "● Tyler") > strings.Index(plain, "○ Ian") {
+		t.Fatalf("expected online user Tyler sorted ahead of away user Ian")
+	}
+
+	// Collapsing CHANNELS section hides its items and shows collapsed count.
+	m.toggleSidebarSection("CHANNELS")
+	plainCollapsed := ansi.Strip(m.View().Content)
+	if !strings.Contains(plainCollapsed, "▸ CHANNELS (2)") {
+		t.Fatalf("expected collapsed CHANNELS (2) header:\n%s", plainCollapsed)
+	}
+	m.toggleSidebarSection("CHANNELS")
+
+	// Neovim-style live sidebar filter ('/' in sidebar -> fuzzy match finds even stale conversations!).
+	m.Update(tea.KeyPressMsg{Code: '/', Text: "/"})
+	if !m.sidebarFiltering {
+		t.Fatalf("expected '/' in sidebar to activate live sidebar filter")
+	}
+	for _, r := range "anc" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	if got := m.selectableSidebarCount(); got != 1 {
+		t.Fatalf("expected 1 filtered match for 'anc', got %d", got)
+	}
+	if sel := m.selectedSidebarChannel(); sel == nil || sel.ID != "C_OLD" {
+		t.Fatalf("expected filtered stale channel C_OLD, got %+v", sel)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.sidebarFiltering || m.sidebarFilter.Value() != "" {
+		t.Fatalf("expected Esc to exit and clear sidebar filter")
+	}
+}
+
+func TestMutedChannelsHiddenFromSidebarAndUnmutedInSettings(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	m.unreadsOnly = false
+	recentTS := fmt.Sprintf("%d.000100", time.Now().Add(-1*time.Hour).Unix())
+	m.channels = []store.Channel{
+		{TeamID: "T1", ID: "C1", DisplayName: "#general", Kind: "channel", LatestTS: recentTS},
+		{TeamID: "T1", ID: "C2", DisplayName: "#noisy-alerts", Kind: "channel", IsMuted: true, UnreadCount: 12, LatestTS: recentTS},
+		{TeamID: "T1", ID: "C3", DisplayName: "#secret-muted", Kind: "private", IsPrivate: true, IsMuted: true, LatestTS: recentTS},
+	}
+	m.activeChan = &m.channels[0]
+	m.rebuildSidebarRows()
+
+	// Muted channels must be completely hidden from the sidebar (no MUTED section either).
+	plain := ansi.Strip(m.View().Content)
+	if strings.Contains(plain, "#noisy-alerts") || strings.Contains(plain, "secret-muted") || strings.Contains(plain, "MUTED") {
+		t.Fatalf("muted channels must be hidden from sidebar:\n%s", plain)
+	}
+	if got := m.selectableSidebarCount(); got != 1 {
+		t.Fatalf("expected only 1 visible unmuted channel in sidebar, got %d", got)
+	}
+
+	// Open Settings -> navigate to "Muted channels" -> open sub-view.
+	m.Update(tea.KeyPressMsg{Code: ',', Text: ","})
+	if m.modal != modalSettings {
+		t.Fatalf("expected modalSettings, got %v", m.modal)
+	}
+	settingsPlain := ansi.Strip(m.View().Content)
+	if !strings.Contains(settingsPlain, "Muted channels") || !strings.Contains(settingsPlain, "2 channels") {
+		t.Fatalf("expected Settings to show 2 muted channels:\n%s", settingsPlain)
+	}
+	// Move down twice to "Muted channels" (index 2) and press Enter.
+	m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !m.settingsMutedView {
+		t.Fatalf("expected Enter on Muted channels to open muted list sub-view")
+	}
+	mutedPlain := ansi.Strip(m.View().Content)
+	if !strings.Contains(mutedPlain, "#noisy-alerts") || !strings.Contains(mutedPlain, "secret-muted") || !strings.Contains(mutedPlain, "[ Unmute ]") {
+		t.Fatalf("expected muted channels list in Settings:\n%s", mutedPlain)
+	}
+
+	// Press Enter to unmute the first muted channel (#noisy-alerts).
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if got := len(m.mutedChannelsList()); got != 1 {
+		t.Fatalf("expected 1 remaining muted channel after unmute, got %d", got)
+	}
+	if got := m.selectableSidebarCount(); got != 2 {
+		t.Fatalf("expected unmuted channel to immediately return to sidebar (count 2), got %d", got)
+	}
+
+	// Esc returns from Muted Channels sub-view back to main Settings, second Esc closes Settings.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.modal != modalSettings || m.settingsMutedView {
+		t.Fatalf("expected first Esc to return to main Settings view, got modal=%v mutedView=%v", m.modal, m.settingsMutedView)
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.modal != modalNone {
+		t.Fatalf("expected second Esc to close Settings modal")
+	}
+}
+
+func TestSidebarNaturalViewportScroll(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 20})
+	m.unreadsOnly = false
+	recentTS := fmt.Sprintf("%d.000100", time.Now().Add(-1*time.Hour).Unix())
+	for i := 0; i < 30; i++ {
+		m.channels = append(m.channels, store.Channel{
+			TeamID:      "T1",
+			ID:          fmt.Sprintf("C%02d", i),
+			DisplayName: fmt.Sprintf("#chan-%02d", i),
+			Kind:        "channel",
+			LatestTS:    recentTS,
+		})
+	}
+	m.activeChan = &m.channels[0]
+	m.focus = focusSidebar
+	m.rebuildSidebarRows()
+	_ = m.View()
+
+	// Jump to bottom ('G'): viewport should scroll to the bottom.
+	m.Update(tea.KeyPressMsg{Code: 'G', Text: "G"})
+	_ = m.View()
+	bottomScroll := m.sidebarScroll
+	if bottomScroll == 0 {
+		t.Fatalf("expected sidebar to scroll down when jumping to bottom")
+	}
+
+	// Move up 3 items with 'k': cursor must walk up inside the viewport without scrolling!
+	for i := 0; i < 3; i++ {
+		m.Update(tea.KeyPressMsg{Code: 'k', Text: "k"})
+		_ = m.View()
+		if m.sidebarScroll != bottomScroll {
+			t.Fatalf("step %d: expected sidebarScroll to stay anchored at %d while walking up inside viewport, got %d", i+1, bottomScroll, m.sidebarScroll)
+		}
+	}
+
+	// Keep walking up past the top edge of the viewport: sidebarScroll must decrease.
+	for i := 0; i < m.sidebarMaxRows; i++ {
+		m.Update(tea.KeyPressMsg{Code: 'k', Text: "k"})
+		_ = m.View()
+	}
+	if m.sidebarScroll >= bottomScroll {
+		t.Fatalf("expected sidebarScroll to move up once cursor passed top edge (got %d vs %d)", m.sidebarScroll, bottomScroll)
+	}
+}
+
+func TestAgnosticUnreadFeedThreadsAndChannels(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.client = nil // unit test without live socket
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	m.unreadsOnly = true
+	m.focus = focusSidebar
+
+	chEng := store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#engineering", Kind: "channel", UnreadCount: 1, LatestTS: "1700001000.000100"}
+	chOps := store.Channel{TeamID: "T1", ID: "C2", DisplayName: "#ops", Kind: "channel", LatestTS: "1700000500.000100"}
+	dmAlice := store.Channel{TeamID: "T1", ID: "D1", DisplayName: "@Alice", Kind: "dm", UnreadCount: 2, LatestTS: "1700003000.000100"}
+	m.channels = []store.Channel{chEng, chOps, dmAlice}
+	m.channelByID = map[string]store.Channel{"C1": chEng, "C2": chOps, "D1": dmAlice}
+
+	thMention := store.UnreadThread{
+		TeamID: "T1", ChannelID: "C2", ChannelName: "#ops", ChannelKind: "channel",
+		ThreadTS: "1700000100.000100", LatestReply: "1700004000.000100",
+		UnreadCount: 2, MentionCount: 1, RootText: "Rollback plan for worker",
+	}
+	thNormal := store.UnreadThread{
+		TeamID: "T1", ChannelID: "C1", ChannelName: "#engineering", ChannelKind: "channel",
+		ThreadTS: "1700000200.000100", LatestReply: "1700002000.000100",
+		UnreadCount: 3, RootText: "Database migration timing",
+	}
+	m.unreadThreads = []store.UnreadThread{thMention, thNormal}
+	m.unreadThreadByKey = map[string]store.UnreadThread{
+		"T1/C2/1700000100.000100": thMention,
+		"T1/C1/1700000200.000100": thNormal,
+	}
+	m.activeChan = &chEng
+	m.messages = []store.Message{
+		{TeamID: "T1", ChannelID: "C1", TS: "1700000200.000100", ThreadTS: "1700000200.000100", AuthorName: "Bob", Text: "Database migration timing", ReplyCount: 4},
+	}
+	m.rebuildSidebarRows()
+
+	// Total unread feed count: 2 unread channels/DMs + 2 unread threads = 4.
+	if got := m.selectableSidebarCount(); got != 4 {
+		t.Fatalf("expected 4 items in agnostic Unreads feed, got %d", got)
+	}
+	if got := m.unreadChannelCount(); got != 4 {
+		t.Fatalf("expected unread badge count 4, got %d", got)
+	}
+
+	plain := ansi.Strip(m.View().Content)
+	if !strings.Contains(plain, "🧵") || !strings.Contains(plain, "UNREADS") || !strings.Contains(plain, "MENTIONS") {
+		t.Fatalf("expected agnostic MENTIONS + UNREADS feed with thread icon:\n%s", plain)
+	}
+	if !strings.Contains(plain, "● 3 new") {
+		t.Fatalf("expected inline unread thread highlight on parent message in timeline:\n%s", plain)
+	}
+
+	// Row 0 is the mention thread (thMention). Pressing Enter opens C2 AND jumps straight into the thread!
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.activeChan == nil || m.activeChan.ID != "C2" {
+		t.Fatalf("expected Enter on unread thread to switch to parent channel C2, got %+v", m.activeChan)
+	}
+	if !m.threadOpen || m.threadTS != "1700000100.000100" || m.focus != focusThread {
+		t.Fatalf("expected Enter on unread thread to open & focus thread drawer, got open=%v ts=%q focus=%v", m.threadOpen, m.threadTS, m.focus)
+	}
+	if got := len(m.unreadThreads); got != 1 {
+		t.Fatalf("expected opening unread thread to mark it read (1 remaining), got %d", got)
+	}
+
+	// Next, focus sidebar, select remaining unread thread (thNormal), and press 'm' to mark it read without opening.
+	m.setFocus(focusSidebar)
+	// Order in UNREADS by recency: dmAlice (3000) -> thNormal (2000) -> chEng (1000).
+	m.sidebarIdx = 1
+	m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	if got := len(m.unreadThreads); got != 0 {
+		t.Fatalf("expected 'm' on unread thread in sidebar to mark it read (0 remaining), got %d", got)
+	}
+}
+
+func TestTypingNoticeExpiryAndThreadDrawerHidesReplyCount(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
+	ch1 := store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#general", Kind: "channel"}
+	ch2 := store.Channel{TeamID: "T1", ID: "C2", DisplayName: "#ops", Kind: "channel"}
+	m.channels = []store.Channel{ch1, ch2}
+	m.channelByID = map[string]store.Channel{"C1": ch1, "C2": ch2}
+	m.userByID["U1"] = store.User{ID: "U1", DisplayName: "Alice"}
+	m.activeChan = &ch1
+
+	// Typing event shows in footer for C1.
+	_, cmd := m.Update(daemonEventMsg{ev: rpc.Event{Type: "typing", TeamID: "T1", ChannelID: "C1", UserID: "U1"}})
+	if cmd == nil {
+		t.Fatalf("expected typing event to schedule auto-clear timer")
+	}
+	if !strings.Contains(m.footerText(), "Alice is typing") {
+		t.Fatalf("expected footer to show typing notice, got %q", m.footerText())
+	}
+
+	// Switching to C2 immediately hides C1's typing notice.
+	m.activeChan = &ch2
+	if strings.Contains(m.footerText(), "Alice is typing") {
+		t.Fatalf("expected switching channels to hide C1's typing notice, got %q", m.footerText())
+	}
+
+	// Back on C1, clearTypingMsg expires the notice cleanly.
+	m.activeChan = &ch1
+	m.Update(clearTypingMsg{seq: m.typingSeq})
+	if m.typingNotice != "" || strings.Contains(m.footerText(), "Alice is typing") {
+		t.Fatalf("expected clearTypingMsg to clear typing notice, got %q", m.typingNotice)
+	}
+
+	// Incoming message from typing user clears the notice immediately too.
+	m.Update(daemonEventMsg{ev: rpc.Event{Type: "typing", TeamID: "T1", ChannelID: "C1", UserID: "U1"}})
+	m.Update(daemonEventMsg{ev: rpc.Event{Type: "message", TeamID: "T1", ChannelID: "C1", UserID: "U1", TS: "1700005000.000100"}})
+	if m.typingNotice != "" {
+		t.Fatalf("expected message from typing user to clear typingNotice, got %q", m.typingNotice)
+	}
+
+	// Thread drawer must NOT render the "1 reply (press t)" hint inside the thread pane.
+	parent := store.Message{
+		TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", ThreadTS: "1700001000.000100",
+		AuthorName: "Alice", Text: "Parent message", ReplyCount: 1,
+	}
+	reply := store.Message{
+		TeamID: "T1", ChannelID: "C1", TS: "1700001100.000100", ThreadTS: "1700001000.000100",
+		AuthorName: "Bob", Text: "Reply inside thread",
+	}
+	m.messages = []store.Message{parent}
+	m.threadOpen = true
+	m.threadTS = parent.TS
+	m.threadMsgs = []store.Message{parent, reply}
+	m.msgCacheRev++
+
+	threadPane := ansi.Strip(m.renderThreadPane(80, 60, 30))
+	if strings.Contains(threadPane, "press t") || strings.Contains(threadPane, "1 reply") {
+		t.Fatalf("thread drawer should not show reply count / press t hint:\n%s", threadPane)
+	}
+	timelinePane := ansi.Strip(m.renderTimelinePane(0, 80, 30))
+	if !strings.Contains(timelinePane, "1 reply") {
+		t.Fatalf("main timeline should still show reply count hint:\n%s", timelinePane)
 	}
 }

@@ -1,7 +1,7 @@
 # slack-rex
 
 > **Never open Electron Slack again.**  
-> A fast, single-binary, multi-workspace Slack client & AI-agent bridge built natively for **[Rex](https://www.superlogical.com/rex)** (and works in Ghostty, Kitty, and any modern terminal).
+> A fast, single-binary, multi-workspace Slack terminal client & AI-agent bridge — works standalone in **Ghostty, Kitty, WezTerm, Alacritty, iTerm2, tmux, Zellij**, and any modern terminal, with optional deep integration for **[Rex](https://www.superlogical.com/rex)**.
 
 [![CI](https://github.com/kvkenyon/slack-rex/actions/workflows/ci.yml/badge.svg)](https://github.com/kvkenyon/slack-rex/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white)](https://go.dev)
@@ -21,10 +21,10 @@ Most terminal Slack clients require workspace admin approval for a custom OAuth 
 
 - **Zero Admin Approval & Multi-Workspace** — Imports your already signed-in macOS Slack Desktop session in one command (`slack-rex auth --desktop`, decrypted locally via macOS Keychain) or from a browser `Copy as cURL` snippet (`slack-rex auth --curl`). Credentials live exclusively in macOS Keychain.
 - **Game-Loop Framebuffer (Bubble Tea v2 + Ultraviolet)** — Double-buffered 2D cell grid with cell-level diffing, **DEC Mode 2026 Synchronized Output**, and cached message-list rendering. Zero tearing, zero flicker, silky 1-line macOS trackpad momentum scrolling.
-- **Real Inline Images & Custom Workspace Emojis** — Renders Slack photos, screenshots, and custom workspace emojis inline using **Kitty Graphics Protocol virtual placements (`U=1`)** with automatic viewport clipping, fullscreen zoom (`v`), drag-and-drop file upload, and `Ctrl+V` macOS clipboard screenshot paste.
-- **Faithful Slack Rendering** — Full Slack Block Kit (`header`, `section`, `rich_text`, `context`, `actions`, `image`), colored GitHub/Linear/Sentry attachment cards, Linear/Notion smart-link pills (`attachment_mention`), clickable **OSC 8** hyperlinks, visual emoji picker (`+` / `Alt+E`), and channel muting (`M`, synced back to Slack).
-- **Unreads-First Sidebar + Full Mouse Support** — Opens directly to your unread mentions, DMs, drafts, and channels (`u` toggles All). Click channels, messages, thread hints, tabs, emojis, or composer; double-click any message to open its thread; wheel-scroll any pane under the pointer.
-- **Native Rex Superpowers** — Live unread/mention badges via **OSC 7501**, automatic tab restoration via **OSC 7577**, pop-out any channel or thread into its own Rex tab (`p`) or floating overlay (`f`), and global Command Palette triage/reply (`Alt+Cmd+S`) from *any* Rex pane without switching context.
+- **Works in Any Terminal (No Rex Required)** — Runs standalone on macOS & Linux in **Ghostty, Kitty, WezTerm, iTerm2, Alacritty, Terminal.app, tmux, and Zellij**. Inline images & sender avatars render via Kitty Graphics Protocol where supported and automatically fall back to crisp colored half-blocks (`▀`) everywhere else. Pop-out tabs (`p`) and floating panes (`f`) adapt natively to **tmux**, **Zellij**, **Kitty**, **WezTerm**, and **Rex**.
+- **Sender Avatars, Inline Images & Custom Workspace Emojis** — Renders user & bot/app profile icons, photos, screenshots, and custom emojis inline with automatic viewport clipping, fullscreen zoom (`v`), drag-and-drop file upload, and `Ctrl+V` clipboard screenshot paste (macOS & Linux Wayland/X11).
+- **Vim Ergonomics + Full Mouse Support** — Unreads-first sidebar (`u` toggles All), mouse click & wheel scroll, **drag-to-select copy-on-release** + Vim yank (`y`/`Y` via OSC 52 + clipboard), Back/Forward history (`b`/`B`), interactive **Settings screen** (`,` / `S`), and safe **iCloud Drive / Google Drive** SQLite snapshot sync (`slack-rex cloud`).
+- **Optional Rex Superpowers** — When running inside Rex, automatically enables live unread/mention session pills (**OSC 7501**), session auto-resume (**OSC 7577**), and global Command Palette triage/reply (`Alt+Cmd+L` / `Alt+Cmd+S`).
 - **Built for AI Coding Agents** — Persistent local daemon with a pure-Go **SQLite WAL + FTS5** cache and Unix-socket RPC (`<10ms` CLI queries). Claude Code, Codex, or Antigravity can summarize your inbox (`slack-rex digest --json`) and stage drafts (`slack-rex draft set --source agent`) that show up in the TUI for one-keypress human approval — agents never send messages behind your back.
 
 ---
@@ -60,7 +60,22 @@ slack-rex auth --curl
 ```
 *(Run again for additional workspaces.)*
 
-### 3. Install Rex Integration *(optional — works standalone in Ghostty/Kitty too!)*
+### 3. Install Background Daemon & Launch (Any Terminal)
+
+```sh
+# Install OS-managed daemon (launchd on macOS / systemd --user on Linux)
+# Pass --auto-update to automatically install new GitHub Releases & restart
+slack-rex service install --auto-update
+
+# Launch directly in Ghostty, Kitty, WezTerm, Alacritty, iTerm2, tmux, or Zellij!
+slack-rex
+```
+
+*(Launching `slack-rex` also auto-starts the background daemon if you skip `service install`.)*
+
+### 4. Optional: Rex Integration
+
+If you use [Rex](https://www.superlogical.com/rex), install the Lua plugin for global shortcuts (`Alt+Cmd+L` Open Slack Session, `Alt+Cmd+S` Quick Inbox Reply) and OSC 7501/7577 integration:
 
 ```sh
 slack-rex rex-install
@@ -81,29 +96,16 @@ rex.set("resume.trust.slack_rex", {
 })
 ```
 
-### 4. Install Background Daemon & Launch
+### Live Updates & Cloud Sync
 
 ```sh
-# Install OS-managed daemon (launchd on macOS / systemd --user on Linux)
-# Pass --auto-update to automatically install new GitHub Releases & restart
-slack-rex service install --auto-update
-
-# Launch inside Rex
-rex new slack -- slack-rex
-
-# Or directly in Ghostty / Kitty / any modern terminal
-slack-rex
+slack-rex update --check        # Check for a newer GitHub Release
+slack-rex update                # Verify SHA-256, atomically swap binary, and restart daemon
+slack-rex cloud setup --icloud  # Safe WAL-free VACUUM INTO snapshots (also --gdrive or --dir)
+slack-rex service status        # Check launchd / systemd daemon status
 ```
 
-### Live Updates
-
-```sh
-slack-rex update --check    # Check for a newer GitHub Release
-slack-rex update            # Verify SHA-256, atomically swap binary, and restart daemon
-slack-rex service status    # Check launchd / systemd daemon status
-```
-
-Open TUI sessions automatically reconnect when the daemon restarts (and you can press `U` inside the TUI to update on demand).
+Open TUI sessions automatically reconnect when the daemon restarts (press `U` inside the TUI to update on demand, or `,` / `S` to open Settings).
 
 ---
 
@@ -111,22 +113,25 @@ Open TUI sessions automatically reconnect when the daemon restarts (and you can 
 
 | Input | Action |
 |---|---|
-| **Mouse** | Click sidebar tabs/channels, messages (`2×` click opens thread), composer, emojis; wheel scrolls pane under pointer |
+| **Mouse** | Click sidebar/messages (`2×` click = thread), drag text to **copy on select**, wheel scrolls pane under pointer |
 | `u` | Toggle sidebar: **Unreads Only** ↔ **All Channels & DMs** |
 | `Ctrl+K` | Quick Switcher across all workspaces, channels & DMs |
-| `j` / `k` / `↑` / `↓` | Move cursor through channels or messages (`g` top, `G` bottom) |
+| `j` / `k` / `h` / `l` | Navigate messages & panes (`g` top, `G` bottom, `h`/`l` between sidebar, timeline & thread) |
+| `b` / `B` (`Alt+←`/`→`) | Navigate **Back** / **Forward** across channel & search history |
+| `y` / `Y` | **Yank (copy)** message text (`y`) or link/quote (`Y`) via OSC 52 + clipboard |
 | `i` / `a` | Focus message composer (`Enter` send, `Alt+Enter` newline, `Esc` cancel) |
 | `Tab` | Autocomplete `@user`, `#channel`, `:emoji:` in composer (or cycle panes) |
 | `Ctrl+E` | Compose long message in `$EDITOR` |
 | `t` / `Enter` | Open thread drawer for selected message (`Esc` closes) |
 | `+` / `Alt+E` | Visual emoji picker (standard Unicode + custom workspace emojis!) |
-| `v` / `o` | Fullscreen Kitty image zoom (`v`) · Open link, Huddle, or file via `rex open` (`o`) |
-| `Ctrl+V` / `V` | Paste screenshot directly from macOS clipboard and upload |
+| `v` / `o` | Fullscreen image zoom (`v`) · Open link, Huddle, or file (`o`) |
+| `Ctrl+V` / `V` | Paste screenshot directly from clipboard (macOS & Linux Wayland/X11) |
 | Drag & Drop / `A` | Drop any screenshot or file onto the pane to attach & upload |
 | `m` / `M` | Mark channel read (`m`) · Mute / unmute channel synced to Slack (`M`) |
 | `e` / `d` | Edit or delete selected message |
 | `/` | Search local SQLite FTS5 cache (`Ctrl+R` toggles Slack remote search) |
-| `p` / `f` | Pop out active channel/thread to a Rex **Tab** (`p`) or **Floating Pane** (`f`) |
+| `p` / `f` | Pop out active channel/thread to a **Tab** (`p`) or **Floating Pane** (`f`) in Rex, tmux, Zellij, Kitty, or WezTerm |
+| `,` / `S` | Open interactive **Settings** screen (notifications, copy-on-select, auto-update, cloud sync, daemon) |
 | `[` / `w` / `r` / `U` | Toggle sidebar (`[`) · Cycle workspace (`w`) · Refresh (`r`) · Live update (`U`) |
 | `?` / `q` | Help modal (`?`) · Quit with confirmation dialog (`q`) |
 

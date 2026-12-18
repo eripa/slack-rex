@@ -129,6 +129,14 @@ type MarkReadParams struct {
 	Immediate bool   `json:"immediate,omitempty"`
 }
 
+// MarkThreadReadParams marks a subscribed thread as read.
+type MarkThreadReadParams struct {
+	TeamID   string `json:"team_id,omitempty"`
+	Channel  string `json:"channel"`
+	ThreadTS string `json:"thread_ts"`
+	TS       string `json:"ts,omitempty"`
+}
+
 // MuteParams mutes or unmutes a channel.
 type MuteParams struct {
 	TeamID  string `json:"team_id,omitempty"`

@@ -16,6 +16,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/kvkenyon/slack-rex/internal/config"
 	"github.com/kvkenyon/slack-rex/internal/rex"
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/service"
@@ -52,24 +53,46 @@ const (
 	modalConfirmDelete
 	modalConfirmQuit
 	modalImagePreview
+	modalSettings
 )
 
-// sidebarRow is either a non-selectable section header or a selectable channel entry.
+// sidebarRow is either a non-selectable section header or a selectable channel/thread entry.
 type sidebarRow struct {
-	section string
-	channel *store.Channel
+	section    string
+	sectionKey string
+	channel    *store.Channel
+	thread     *store.UnreadThread
+}
+
+func (r sidebarRow) isSelectable() bool {
+	return r.channel != nil || r.thread != nil
+}
+
+type navLocation struct {
+	teamID      string
+	channelID   string
+	displayName string
+	threadOpen  bool
+	threadTS    string
 }
 
 // Tea messages for async RPC results & live daemon events.
 type (
 	bootstrapMsg struct {
-		status   rpc.StatusResult
-		channels []store.Channel
-		users    []store.User
-		emojis   []store.CustomEmoji
-		inbox    []store.InboxItem
-		drafts   []store.Draft
-		err      error
+		status        rpc.StatusResult
+		cfg           config.Config
+		hasCfg        bool
+		channels      []store.Channel
+		users         []store.User
+		presence      map[string]string
+		emojis        []store.CustomEmoji
+		inbox         []store.InboxItem
+		unreadThreads []store.UnreadThread
+		drafts        []store.Draft
+		err           error
+	}
+	presenceLoadedMsg struct {
+		presence map[string]string
 	}
 	messagesLoadedMsg struct {
 		channel  store.Channel
@@ -102,6 +125,15 @@ type (
 	selfUpdateResultMsg    struct {
 		res updater.Result
 		err error
+	}
+	clearStatusMsg struct {
+		seq uint64
+	}
+	clearErrMsg struct {
+		seq uint64
+	}
+	clearTypingMsg struct {
+		seq uint64
 	}
 	editorFinishedMsg struct {
 		text string
@@ -208,16 +240,24 @@ type Model struct {
 	focus        focusArea
 	modal        modalKind
 
-	workspaces  []rpc.WorkspaceStatus
-	activeTeam  string // "" means all workspaces
-	channels    []store.Channel
-	channelByID map[string]store.Channel
-	userByID    map[string]store.User
-	inbox       []store.InboxItem
-	draftsByKey map[string]store.Draft
+	workspaces        []rpc.WorkspaceStatus
+	activeTeam        string // "" means all workspaces
+	channels          []store.Channel
+	channelByID       map[string]store.Channel
+	userByID          map[string]store.User
+	presenceByUser    map[string]string
+	inbox             []store.InboxItem
+	unreadThreads     []store.UnreadThread
+	unreadThreadByKey map[string]store.UnreadThread
+	draftsByKey       map[string]store.Draft
+	collapsedSections map[string]bool
+	sidebarFilter     textinput.Model
+	sidebarFiltering  bool
 
 	sidebarRows          []sidebarRow
 	sidebarIdx           int // index into selectable channels in sidebarRows
+	sidebarScroll        int // first visible row index in sidebarRows
+	sidebarMaxRows       int // last rendered viewport row capacity for sidebarRows
 	activeChan           *store.Channel
 	messages             []store.Message
 	msgIdx               int
@@ -250,37 +290,55 @@ type Model struct {
 	searchRes      []store.Message
 	searchIdx      int
 	searchRem      bool
+	navBack        []navLocation
+	navForward     []navLocation
 	emojiCatalog   []EmojiEntry
 	emojiIdx       int
 	emojiForInsert bool // true: insert into composer; false: react to selected message
 
-	statusLine    string
-	errLine       string
-	typingNotice  string
-	latestVersion string
-	updateURL     string
-	previewName   string
-	previewPath   string
-	previewImg    image.Image
-	previewCols   int
-	previewRows   int
-	frameImages   []tea.Image
+	statusLine        string
+	statusSeq         uint64
+	errLine           string
+	errSeq            uint64
+	typingNotice      string
+	typingChanID      string
+	typingUserID      string
+	typingSeq         uint64
+	latestVersion     string
+	updateURL         string
+	cfg               config.Config
+	cfgLoaded         bool
+	svcInfo           service.Info
+	settingsIdx       int
+	settingsMutedView bool
+	settingsMutedIdx  int
+	sel               textSelection
+	lastScreenLines   []string
+	previewName       string
+	previewPath       string
+	previewImg        image.Image
+	previewCols       int
+	previewRows       int
+	frameImages       []tea.Image
 
 	// Exact screen hit-boxes recorded during View() for click accuracy.
-	sidebarTabUnreads clickRect
-	sidebarTabAll     clickRect
-	sidebarHitY       map[int]int // screen Y -> selectable sidebarIdx
-	timelineHitY      map[int]int // screen Y -> m.messages index
-	timelineThreadY   map[int]int // screen Y -> m.messages index (thread reply hint line)
-	threadHitY        map[int]int // screen Y -> m.threadMsgs index
-	timelineRect      clickRect
-	threadRect        clickRect
-	composerRect      clickRect
-	threadCloseRect   clickRect
-	modalBoxRect      clickRect
-	modalItemHits     []clickRect
-	lastClickTime     time.Time
-	lastClickMsgIdx   int
+	sidebarSettingsRect clickRect
+	sidebarTabUnreads   clickRect
+	sidebarTabAll       clickRect
+	sidebarFilterRect   clickRect
+	sidebarSectionHits  map[int]string // screen Y -> sectionKey
+	sidebarHitY         map[int]int    // screen Y -> selectable sidebarIdx
+	timelineHitY        map[int]int    // screen Y -> m.messages index
+	timelineThreadY     map[int]int    // screen Y -> m.messages index (thread reply hint line)
+	threadHitY          map[int]int    // screen Y -> m.threadMsgs index
+	timelineRect        clickRect
+	threadRect          clickRect
+	composerRect        clickRect
+	threadCloseRect     clickRect
+	modalBoxRect        clickRect
+	modalItemHits       []clickRect
+	lastClickTime       time.Time
+	lastClickMsgIdx     int
 }
 
 // NewModel builds the Bubble Tea model for slack-rex.
@@ -314,6 +372,12 @@ func NewModel(opts Options) *Model {
 	mi.SetVirtualCursor(true)
 	mi.CharLimit = 256
 
+	sf := textinput.New()
+	sf.Prompt = ""
+	sf.Placeholder = "Filter conversations…"
+	sf.SetVirtualCursor(true)
+	sf.CharLimit = 80
+
 	popout := opts.Channel != ""
 	initialFocus := focusSidebar
 	if popout {
@@ -321,34 +385,40 @@ func NewModel(opts Options) *Model {
 	}
 
 	m := &Model{
-		opts:            opts,
-		client:          rpc.NewClient(opts.SocketPath),
-		styles:          defaultStyles(),
-		ctx:             ctx,
-		cancel:          cancel,
-		popoutMode:      popout,
-		sidebarShown:    !popout,
-		unreadsOnly:     true, // Focus on unread DMs & channels by default; press `u` to toggle All
-		focus:           initialFocus,
-		activeTeam:      opts.TeamID,
-		channelByID:     make(map[string]store.Channel),
-		userByID:        make(map[string]store.User),
-		draftsByKey:     make(map[string]store.Draft),
-		inlineImages:    make(map[string]*inlineImageState),
-		avatars:         make(map[string]*avatarState),
-		emojiImgLoading: make(map[string]bool),
-		nextImageID:     10000,
-		refreshedChans:  make(map[string]bool),
-		timelineScroll:  -1,
-		threadScroll:    -1,
-		sidebarHitY:     make(map[int]int),
-		timelineHitY:    make(map[int]int),
-		timelineThreadY: make(map[int]int),
-		threadHitY:      make(map[int]int),
-		composer:        ta,
-		modalInput:      mi,
-		emojiCatalog:    BuildEmojiCatalog(nil),
-		statusLine:      "Connecting to slack-rex daemon…",
+		opts:               opts,
+		client:             rpc.NewClient(opts.SocketPath),
+		styles:             defaultStyles(),
+		ctx:                ctx,
+		cancel:             cancel,
+		popoutMode:         popout,
+		sidebarShown:       !popout,
+		unreadsOnly:        true, // Focus on unread DMs & channels by default; press `u` to toggle All
+		cfg:                config.DefaultConfig(),
+		focus:              initialFocus,
+		activeTeam:         opts.TeamID,
+		channelByID:        make(map[string]store.Channel),
+		userByID:           make(map[string]store.User),
+		presenceByUser:     make(map[string]string),
+		unreadThreadByKey:  make(map[string]store.UnreadThread),
+		draftsByKey:        make(map[string]store.Draft),
+		collapsedSections:  map[string]bool{"OLDER": true},
+		sidebarFilter:      sf,
+		inlineImages:       make(map[string]*inlineImageState),
+		avatars:            make(map[string]*avatarState),
+		emojiImgLoading:    make(map[string]bool),
+		nextImageID:        10000,
+		refreshedChans:     make(map[string]bool),
+		timelineScroll:     -1,
+		threadScroll:       -1,
+		sidebarHitY:        make(map[int]int),
+		sidebarSectionHits: make(map[int]string),
+		timelineHitY:       make(map[int]int),
+		timelineThreadY:    make(map[int]int),
+		threadHitY:         make(map[int]int),
+		composer:           ta,
+		modalInput:         mi,
+		emojiCatalog:       BuildEmojiCatalog(nil),
+		statusLine:         "Connecting to slack-rex daemon…",
 	}
 	// Route all OSC 7501 emissions into pendingESC so Bubble Tea's renderer stays 100% synchronized.
 	m.tracker = rex.NewStatusTracker(&m.pendingESC)
@@ -359,13 +429,17 @@ func NewModel(opts Options) *Model {
 	return m
 }
 
-// Close cleans up subscriptions and Rex OSC 7501/7577 records (called after tea.Program exits).
+// Close cleans up subscriptions and optional Rex OSC 7501/7577 records (called after tea.Program exits).
 func (m *Model) Close() {
 	m.cancel()
-	cleanup := rex.NewStatusTracker(os.Stdout)
-	cleanup.ClearAll()
-	rex.EmitResumeClear(os.Stdout)
-	fmt.Fprint(os.Stdout, rex.DeleteAllKittyImages())
+	if rex.InRex() {
+		cleanup := rex.NewStatusTracker(os.Stdout)
+		cleanup.ClearAll()
+		rex.EmitResumeClear(os.Stdout)
+	}
+	if rex.SupportsKittyPlaceholders() {
+		fmt.Fprint(os.Stdout, rex.DeleteAllKittyImages())
+	}
 }
 
 func (m *Model) Init() tea.Cmd {
@@ -385,6 +459,9 @@ func (m *Model) flushESCCmd() tea.Cmd {
 }
 
 func (m *Model) programResume() *tea.ProgramResume {
+	if !rex.InRex() {
+		return nil
+	}
 	bin, err := os.Executable()
 	if err != nil {
 		bin = "slack-rex"
@@ -437,22 +514,80 @@ func (m *Model) loadBootstrapCmd() tea.Cmd {
 		_ = m.client.Call(ctx, "channels", rpc.ChannelsParams{TeamID: m.activeTeam}, &chans)
 		var users []store.User
 		_ = m.client.Call(ctx, "users", rpc.UsersParams{TeamID: m.activeTeam}, &users)
+		var presence map[string]string
+		_ = m.client.Call(ctx, "presence", rpc.UsersParams{TeamID: m.activeTeam}, &presence)
 		var emojis []store.CustomEmoji
 		_ = m.client.Call(ctx, "emojis", rpc.UsersParams{TeamID: m.activeTeam}, &emojis)
 		var inbox []store.InboxItem
 		_ = m.client.Call(ctx, "inbox", rpc.InboxParams{TeamID: m.activeTeam}, &inbox)
+		var unreadThreads []store.UnreadThread
+		_ = m.client.Call(ctx, "unread_threads", rpc.InboxParams{TeamID: m.activeTeam}, &unreadThreads)
 		var drafts []store.Draft
 		_ = m.client.Call(ctx, "draft_list", rpc.ChannelsParams{TeamID: m.activeTeam}, &drafts)
+		cfg := config.DefaultConfig()
+		hasCfg := m.client.Call(ctx, "config_get", nil, &cfg) == nil
 
 		return bootstrapMsg{
-			status:   st,
-			channels: chans,
-			users:    users,
-			emojis:   emojis,
-			inbox:    inbox,
-			drafts:   drafts,
+			status:        st,
+			cfg:           cfg,
+			hasCfg:        hasCfg,
+			channels:      chans,
+			users:         users,
+			presence:      presence,
+			emojis:        emojis,
+			inbox:         inbox,
+			unreadThreads: unreadThreads,
+			drafts:        drafts,
 		}
 	}
+}
+
+func (m *Model) loadPresenceCmd() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+		defer cancel()
+		var presence map[string]string
+		if err := m.client.Call(ctx, "presence", rpc.UsersParams{TeamID: m.activeTeam}, &presence); err != nil {
+			return nil
+		}
+		return presenceLoadedMsg{presence: presence}
+	}
+}
+
+func (m *Model) setStatus(text string) tea.Cmd {
+	m.statusLine = text
+	m.statusSeq++
+	if text == "" {
+		return nil
+	}
+	seq := m.statusSeq
+	return tea.Tick(4*time.Second, func(time.Time) tea.Msg {
+		return clearStatusMsg{seq: seq}
+	})
+}
+
+func (m *Model) setError(text string) tea.Cmd {
+	m.errLine = text
+	m.errSeq++
+	if text == "" {
+		return nil
+	}
+	seq := m.errSeq
+	return tea.Tick(6*time.Second, func(time.Time) tea.Msg {
+		return clearErrMsg{seq: seq}
+	})
+}
+
+func (m *Model) yankTextCmd(text, label string) tea.Cmd {
+	if strings.TrimSpace(text) == "" {
+		return m.setStatus("Nothing to copy")
+	}
+	osc52 := rex.EncodeOSC52(text)
+	copyLocalCmd := func() tea.Msg {
+		_, _ = rex.CopyClipboard(text)
+		return nil
+	}
+	return tea.Batch(tea.Raw(osc52), copyLocalCmd, m.setStatus("📋 Copied "+label))
 }
 
 func (m *Model) subscribeDaemonCmd() tea.Cmd {
@@ -546,98 +681,150 @@ func (m *Model) loadThreadCmd(teamID, channel, threadTS string, refresh bool) te
 	}
 }
 
-// BuildSidebarRows groups channels into readable sections, honoring unreadsOnly.
-func (m *Model) rebuildSidebarRows() {
-	var mentions, dms, drafts, unreadChans, starred, allDMs, allChans []store.Channel
-
-	for _, c := range m.channels {
-		_, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]
-		isUnread := !c.IsMuted && (c.UnreadCount > 0 || c.MentionCount > 0)
-
-		if m.unreadsOnly {
-			if !isUnread && !hasDraft {
-				continue
-			}
-			switch {
-			case c.MentionCount > 0:
-				mentions = append(mentions, c)
-			case c.Kind == "dm" || c.Kind == "mpim":
-				dms = append(dms, c)
-			case hasDraft:
-				drafts = append(drafts, c)
-			default:
-				unreadChans = append(unreadChans, c)
-			}
-		} else {
-			switch {
-			case isUnread || hasDraft:
-				if c.MentionCount > 0 {
-					mentions = append(mentions, c)
-				} else if c.Kind == "dm" || c.Kind == "mpim" {
-					dms = append(dms, c)
-				} else {
-					unreadChans = append(unreadChans, c)
-				}
-			case c.IsStarred:
-				starred = append(starred, c)
-			case c.Kind == "dm" || c.Kind == "mpim":
-				allDMs = append(allDMs, c)
-			default:
-				allChans = append(allChans, c)
-			}
-		}
-	}
-
-	var rows []sidebarRow
-	appendGroup := func(title string, list []store.Channel) {
-		if len(list) == 0 {
-			return
-		}
-		rows = append(rows, sidebarRow{section: title})
-		for i := range list {
-			c := list[i]
-			rows = append(rows, sidebarRow{channel: &c})
-		}
-	}
-
-	if m.unreadsOnly {
-		appendGroup("MENTIONS", mentions)
-		appendGroup("UNREAD DMs", dms)
-		appendGroup("DRAFTS", drafts)
-		appendGroup("UNREAD CHANNELS", unreadChans)
-	} else {
-		appendGroup("MENTIONS", mentions)
-		appendGroup("UNREAD DMs", dms)
-		appendGroup("UNREAD CHANNELS", unreadChans)
-		appendGroup("STARRED", starred)
-		appendGroup("DIRECT MESSAGES", allDMs)
-		appendGroup("CHANNELS", allChans)
-	}
-
-	m.sidebarRows = rows
-	m.clampSidebarIdx()
-}
-
 func (m *Model) selectableSidebarCount() int {
 	n := 0
 	for _, r := range m.sidebarRows {
-		if r.channel != nil {
+		if r.isSelectable() {
 			n++
 		}
 	}
 	return n
 }
 
-func (m *Model) selectedSidebarChannel() *store.Channel {
+func (m *Model) selectedSidebarRow() *sidebarRow {
 	cur := 0
-	for _, r := range m.sidebarRows {
-		if r.channel == nil {
+	for i := range m.sidebarRows {
+		if !m.sidebarRows[i].isSelectable() {
 			continue
 		}
 		if cur == m.sidebarIdx {
-			return r.channel
+			return &m.sidebarRows[i]
 		}
 		cur++
+	}
+	return nil
+}
+
+func (m *Model) selectedSidebarChannel() *store.Channel {
+	row := m.selectedSidebarRow()
+	if row == nil {
+		return nil
+	}
+	if row.channel != nil {
+		return row.channel
+	}
+	if row.thread != nil {
+		if ch, ok := m.channelByID[row.thread.ChannelID]; ok {
+			return &ch
+		}
+		return &store.Channel{
+			TeamID:      row.thread.TeamID,
+			ID:          row.thread.ChannelID,
+			DisplayName: row.thread.ChannelName,
+			Kind:        row.thread.ChannelKind,
+		}
+	}
+	return nil
+}
+
+func (m *Model) markThreadReadCmd(th store.UnreadThread) tea.Cmd {
+	key := th.TeamID + "/" + th.ChannelID + "/" + th.ThreadTS
+	if m.unreadThreadByKey != nil {
+		delete(m.unreadThreadByKey, key)
+	}
+	filtered := m.unreadThreads[:0]
+	for _, existing := range m.unreadThreads {
+		if existing.TeamID == th.TeamID && existing.ChannelID == th.ChannelID && existing.ThreadTS == th.ThreadTS {
+			continue
+		}
+		filtered = append(filtered, existing)
+	}
+	m.unreadThreads = filtered
+	m.rebuildSidebarRows()
+	m.msgCacheRev++
+	label := th.ChannelName
+	if label == "" {
+		label = "#" + th.ChannelID
+	}
+	statusCmd := m.setStatus("Marked thread in " + label + " read")
+	if m.client == nil {
+		return statusCmd
+	}
+	readTS := th.LatestReply
+	if readTS == "" {
+		readTS = th.ThreadTS
+	}
+	return tea.Batch(statusCmd, func() tea.Msg {
+		err := m.client.Call(m.ctx, "mark_thread_read", rpc.MarkThreadReadParams{
+			TeamID:   th.TeamID,
+			Channel:  th.ChannelID,
+			ThreadTS: th.ThreadTS,
+			TS:       readTS,
+		}, nil)
+		return actionResultMsg{status: "Marked thread in " + label + " read", err: err, reInbox: true}
+	})
+}
+
+func (m *Model) openUnreadThread(th store.UnreadThread) tea.Cmd {
+	ch, ok := m.channelByID[th.ChannelID]
+	if !ok {
+		ch = store.Channel{
+			TeamID:      th.TeamID,
+			ID:          th.ChannelID,
+			TeamName:    th.TeamName,
+			DisplayName: th.ChannelName,
+			Kind:        th.ChannelKind,
+		}
+	}
+	if m.activeChan == nil || m.activeChan.ID != ch.ID || !m.threadOpen || m.threadTS != th.ThreadTS {
+		m.pushNavHistory()
+		m.timelineScroll = -1
+		m.timelineManualScroll = false
+	}
+	m.activeChan = &ch
+	m.threadOpen = true
+	m.threadTS = th.ThreadTS
+	m.threadScroll = -1
+	m.threadManualScroll = false
+	m.setFocus(focusThread)
+	m.resizeComposer()
+	markCmd := m.markThreadReadCmd(th)
+	if m.client == nil {
+		return markCmd
+	}
+	return tea.Batch(
+		m.loadMessagesCmd(ch.TeamID, ch.ID, false),
+		m.loadThreadCmd(ch.TeamID, ch.ID, th.ThreadTS, true),
+		markCmd,
+	)
+}
+
+func (m *Model) activateSelectedSidebarRow() tea.Cmd {
+	row := m.selectedSidebarRow()
+	if row == nil {
+		return nil
+	}
+	if row.thread != nil {
+		return m.openUnreadThread(*row.thread)
+	}
+	if row.channel != nil {
+		ch := *row.channel
+		if m.activeChan == nil || m.activeChan.ID != ch.ID {
+			m.pushNavHistory()
+			m.timelineScroll = -1
+			m.timelineManualScroll = false
+		}
+		m.activeChan = &ch
+		m.threadOpen = false
+		m.threadTS = ""
+		m.threadScroll = -1
+		m.threadManualScroll = false
+		m.setFocus(focusTimeline)
+		m.resizeComposer()
+		if m.client == nil {
+			return nil
+		}
+		return m.loadMessagesCmd(ch.TeamID, ch.ID, false)
 	}
 	return nil
 }
@@ -664,10 +851,18 @@ func (m *Model) unreadChannelCount() int {
 			n++
 		}
 	}
+	for _, th := range m.unreadThreads {
+		if !th.IsMuted && (th.UnreadCount > 0 || th.MentionCount > 0) {
+			n++
+		}
+	}
 	return n
 }
 
 func (m *Model) syncOSCStatus() {
+	if !rex.InRex() {
+		return
+	}
 	if m.popoutMode && m.activeChan != nil {
 		var scoped []store.InboxItem
 		for _, it := range m.inbox {
@@ -697,6 +892,68 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseClickMsg:
 		return m.handleMouseClick(msg)
+
+	case tea.MouseMotionMsg:
+		if m.sel.dragging && m.modal == modalNone {
+			m.sel.endX = msg.X
+			m.sel.endY = msg.Y
+			if m.sel.movedEnough() {
+				m.sel.active = true
+			}
+		}
+		return m, nil
+
+	case tea.MouseReleaseMsg:
+		if m.sel.dragging {
+			sel := m.sel
+			m.sel = textSelection{}
+			if sel.active && m.cfg.CopyOnSelect {
+				text := extractSelectedText(m.lastScreenLines, sel)
+				if text != "" {
+					return m, m.yankTextCmd(text, fmt.Sprintf("%d chars", len([]rune(text))))
+				}
+			}
+		}
+		return m, nil
+
+	case clearStatusMsg:
+		if msg.seq == m.statusSeq {
+			m.statusLine = ""
+		}
+		return m, nil
+
+	case clearTypingMsg:
+		if msg.seq == m.typingSeq {
+			m.typingNotice = ""
+			m.typingChanID = ""
+			m.typingUserID = ""
+		}
+		return m, nil
+
+	case clearErrMsg:
+		if msg.seq == m.errSeq {
+			m.errLine = ""
+		}
+		return m, nil
+
+	case settingsLoadedMsg:
+		if msg.err == nil {
+			m.cfg = msg.cfg
+			m.cfgLoaded = true
+		}
+		m.svcInfo = msg.svc
+		return m, nil
+
+	case settingsSavedMsg:
+		if msg.err != nil {
+			return m, m.setError("Save settings: " + msg.err.Error())
+		}
+		m.cfg = msg.cfg
+		m.cfgLoaded = true
+		if msg.status != "" {
+			return m, m.setStatus(msg.status)
+		}
+		return m, nil
 
 	case tea.PasteMsg:
 		if files := DetectDroppedFiles(msg.Content); len(files) > 0 {
@@ -728,6 +985,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.workspaces = msg.status.Workspaces
 		m.latestVersion = msg.status.LatestVersion
 		m.updateURL = msg.status.UpdateURL
+		if msg.hasCfg {
+			m.cfg = msg.cfg
+			if !m.cfgLoaded {
+				m.unreadsOnly = msg.cfg.UnreadsOnly
+				m.cfgLoaded = true
+			}
+		}
 		m.channels = msg.channels
 		m.channelByID = make(map[string]store.Channel, len(msg.channels))
 		for _, c := range msg.channels {
@@ -737,8 +1001,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, u := range msg.users {
 			m.userByID[u.ID] = u
 		}
+		if len(msg.presence) > 0 {
+			m.presenceByUser = msg.presence
+		}
 		m.emojiCatalog = BuildEmojiCatalog(msg.emojis)
 		m.inbox = msg.inbox
+		m.unreadThreads = msg.unreadThreads
+		m.unreadThreadByKey = make(map[string]store.UnreadThread, len(msg.unreadThreads))
+		for _, th := range msg.unreadThreads {
+			m.unreadThreadByKey[th.TeamID+"/"+th.ChannelID+"/"+th.ThreadTS] = th
+		}
 		m.draftsByKey = make(map[string]store.Draft, len(msg.drafts))
 		for _, d := range msg.drafts {
 			m.draftsByKey[d.TeamID+"/"+d.ChannelID+"/"+d.ThreadTS] = d
@@ -791,6 +1063,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errLine = ""
 		ch := msg.channel
 		sameChan := m.activeChan != nil && m.activeChan.ID == ch.ID
+		if !sameChan && m.typingChanID != ch.ID {
+			m.typingNotice = ""
+			m.typingChanID = ""
+			m.typingUserID = ""
+		}
 		wasAtBottom := !sameChan || m.timelineScroll < 0
 		m.activeChan = &ch
 		m.messages = msg.messages
@@ -799,6 +1076,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.msgIdx = 0
 			m.timelineScroll = -1
 			m.timelineManualScroll = false
+		} else if m.threadOpen && m.threadTS != "" {
+			// Highlight the parent message of the open thread if it's in the loaded timeline.
+			found := false
+			for i, item := range m.messages {
+				if item.TS == m.threadTS {
+					m.msgIdx = i
+					found = true
+					break
+				}
+			}
+			if !found && (wasAtBottom || m.msgIdx >= len(m.messages)) {
+				m.msgIdx = len(m.messages) - 1
+				m.timelineScroll = -1
+				m.timelineManualScroll = false
+			}
 		} else if wasAtBottom || m.msgIdx >= len(m.messages) {
 			m.msgIdx = len(m.messages) - 1
 			m.timelineScroll = -1
@@ -872,12 +1164,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case actionResultMsg:
 		if msg.err != nil {
-			m.errLine = msg.err.Error()
-			return m, nil
+			return m, m.setError(msg.err.Error())
 		}
 		m.errLine = ""
-		m.statusLine = msg.status
 		var cmds []tea.Cmd
+		if msg.status != "" {
+			cmds = append(cmds, m.setStatus(msg.status))
+		}
 		if msg.reInbox {
 			cmds = append(cmds, m.loadBootstrapCmd())
 		}
@@ -933,14 +1226,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case clipboardImageMsg:
 		if msg.err != nil {
-			m.errLine = msg.err.Error()
-			return m, nil
+			return m, m.setError(msg.err.Error())
 		}
 		m.errLine = ""
 		m.pendingFiles = append(m.pendingFiles, msg.path)
 		m.setFocus(focusComposer)
-		m.statusLine = fmt.Sprintf("📎 Screenshot attached from clipboard (%s) — press Enter to upload", filepath.Base(msg.path))
-		return m, nil
+		return m, m.setStatus(fmt.Sprintf("📎 Screenshot attached from clipboard (%s) — press Enter to upload", filepath.Base(msg.path)))
 
 	case customEmojiReadyMsg:
 		delete(m.emojiImgLoading, msg.name)
@@ -982,16 +1273,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case selfUpdateResultMsg:
 		if msg.err != nil {
-			m.errLine = "Update failed: " + msg.err.Error()
-			return m, nil
+			return m, m.setError("Update failed: " + msg.err.Error())
 		}
 		m.errLine = ""
 		if !msg.res.Updated {
-			m.statusLine = fmt.Sprintf("Already up to date (%s)", msg.res.CurrentVersion)
-			return m, nil
+			return m, m.setStatus(fmt.Sprintf("Already up to date (%s)", msg.res.CurrentVersion))
 		}
 		m.latestVersion = ""
-		m.statusLine = fmt.Sprintf("Updated to %s & restarted daemon — reopen TUI to load new UI", msg.res.LatestVersion)
+		return m, m.setStatus(fmt.Sprintf("Updated to %s & restarted daemon — reopen TUI to load new UI", msg.res.LatestVersion))
+
+	case presenceLoadedMsg:
+		if msg.presence != nil {
+			m.presenceByUser = msg.presence
+			m.rebuildSidebarRows()
+		}
 		return m, nil
 
 	case daemonEventMsg:
@@ -999,9 +1294,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.waitNextEventCmd())
 		ev := msg.ev
 		switch ev.Type {
+		case "presence_changed":
+			cmds = append(cmds, m.loadPresenceCmd())
 		case "inbox_changed", "auth_error", "connected", "draft_changed", "update_available", "users_changed":
 			cmds = append(cmds, m.loadBootstrapCmd())
 		case "message", "message_changed", "message_deleted", "reaction":
+			if ev.Type == "message" && ev.ChannelID == m.typingChanID && (m.typingUserID == "" || ev.UserID == m.typingUserID) {
+				m.typingNotice = ""
+				m.typingChanID = ""
+				m.typingUserID = ""
+			}
 			if m.activeChan != nil && ev.ChannelID == m.activeChan.ID {
 				cmds = append(cmds, m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, false))
 				if m.threadOpen && m.threadTS != "" {
@@ -1015,6 +1317,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					name = u.BestName()
 				}
 				m.typingNotice = name + " is typing…"
+				m.typingChanID = ev.ChannelID
+				m.typingUserID = ev.UserID
+				m.typingSeq++
+				seq := m.typingSeq
+				cmds = append(cmds, tea.Tick(5*time.Second, func(time.Time) tea.Msg {
+					return clearTypingMsg{seq: seq}
+				}))
 			}
 		}
 		return m, tea.Batch(cmds...)
@@ -1075,11 +1384,24 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 
 	switch {
 	case sw > 0 && mouse.X < sw:
-		next := m.sidebarIdx + delta
-		count := m.selectableSidebarCount()
-		if next >= 0 && next < count {
-			m.sidebarIdx = next
+		maxRows := m.sidebarMaxRows
+		if maxRows < 1 {
+			maxRows = 10
 		}
+		maxScroll := len(m.sidebarRows) - maxRows
+		if maxScroll < 0 {
+			maxScroll = 0
+		}
+		nextScroll := m.sidebarScroll + delta*step
+		if nextScroll < 0 {
+			nextScroll = 0
+		}
+		if nextScroll > maxScroll {
+			nextScroll = maxScroll
+		}
+		m.sidebarScroll = nextScroll
+		// Keep sidebarIdx inside the scrolled viewport so renderSidebar doesn't snap back.
+		m.keepSidebarCursorInView(m.sidebarScroll, maxRows)
 	case m.threadOpen && m.threadRect.contains(mouse.X, mouse.Y):
 		if m.threadMaxScroll <= 0 {
 			return m, nil
@@ -1132,41 +1454,71 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	// 2. Sidebar clicks
 	sw := m.sidebarWidth()
 	if sw > 0 && mouse.X < sw {
+		if m.sidebarSettingsRect.contains(mouse.X, mouse.Y) {
+			m.sidebarFiltering = false
+			m.sidebarFilter.Blur()
+			m.modal = modalSettings
+			m.settingsIdx = 0
+			m.settingsMutedView = false
+			m.settingsMutedIdx = 0
+			return m, m.loadSettingsCmd()
+		}
+		if m.sidebarFilterRect.contains(mouse.X, mouse.Y) {
+			// Clicking the right-hand [×] clears an active filter; otherwise focus the live filter box.
+			if strings.TrimSpace(m.sidebarFilter.Value()) != "" && mouse.X >= m.sidebarFilterRect.x2-4 {
+				m.sidebarFilter.SetValue("")
+				m.sidebarFiltering = false
+				m.sidebarFilter.Blur()
+				m.sidebarIdx = 0
+				m.rebuildSidebarRows()
+				return m, nil
+			}
+			m.setFocus(focusSidebar)
+			m.sidebarFiltering = true
+			m.sidebarFilter.Focus()
+			return m, nil
+		}
 		if m.sidebarTabUnreads.contains(mouse.X, mouse.Y) {
+			m.sidebarFiltering = false
+			m.sidebarFilter.Blur()
+			if strings.TrimSpace(m.sidebarFilter.Value()) != "" {
+				m.sidebarFilter.SetValue("")
+			}
 			if !m.unreadsOnly {
 				m.unreadsOnly = true
 				m.sidebarIdx = 0
 				m.rebuildSidebarRows()
-				m.statusLine = "Showing unread channels & DMs only"
+				return m, m.setStatus("Showing unread channels & DMs only")
 			}
+			m.rebuildSidebarRows()
 			return m, nil
 		}
 		if m.sidebarTabAll.contains(mouse.X, mouse.Y) {
+			m.sidebarFiltering = false
+			m.sidebarFilter.Blur()
 			if m.unreadsOnly {
 				m.unreadsOnly = false
 				m.sidebarIdx = 0
 				m.rebuildSidebarRows()
-				m.statusLine = "Showing all channels & DMs"
+				return m, m.setStatus("Showing all channels & DMs")
 			}
 			return m, nil
 		}
+		if secKey, ok := m.sidebarSectionHits[mouse.Y]; ok {
+			m.sidebarFiltering = false
+			m.sidebarFilter.Blur()
+			m.toggleSidebarSection(secKey)
+			m.setFocus(focusSidebar)
+			return m, nil
+		}
 		if idx, ok := m.sidebarHitY[mouse.Y]; ok {
+			m.sidebarFiltering = false
+			m.sidebarFilter.Blur()
 			m.sidebarIdx = idx
-			if sel := m.selectedSidebarChannel(); sel != nil {
-				ch := *sel
-				if m.activeChan == nil || m.activeChan.ID != ch.ID {
-					m.timelineScroll = -1
-					m.timelineManualScroll = false
-				}
-				m.activeChan = &ch
-				m.threadOpen = false
-				m.threadTS = ""
-				m.threadScroll = -1
-				m.threadManualScroll = false
-				m.setFocus(focusTimeline)
-				m.resizeComposer()
-				return m, m.loadMessagesCmd(ch.TeamID, ch.ID, false)
+			if cmd := m.activateSelectedSidebarRow(); cmd != nil {
+				return m, cmd
 			}
+			return m, nil
 		}
 		m.setFocus(focusSidebar)
 		return m, nil
@@ -1180,7 +1532,7 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 
 	// 4. Thread pane clicks (when open)
 	if m.threadOpen && m.threadRect.contains(mouse.X, mouse.Y) {
-		if m.threadCloseRect.contains(mouse.X, mouse.Y) && !m.popoutMode {
+		if m.threadCloseRect.contains(mouse.X, mouse.Y) && m.opts.ThreadTS == "" {
 			m.threadOpen = false
 			m.threadTS = ""
 			m.threadScroll = -1
@@ -1188,6 +1540,9 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			m.setFocus(focusTimeline)
 			m.resizeComposer()
 			return m, nil
+		}
+		if m.cfg.CopyOnSelect {
+			m.sel = textSelection{dragging: true, startX: mouse.X, startY: mouse.Y, endX: mouse.X, endY: mouse.Y, bounds: m.threadRect}
 		}
 		if idx, ok := m.threadHitY[mouse.Y]; ok && idx >= 0 && idx < len(m.threadMsgs) {
 			m.threadIdx = idx
@@ -1198,6 +1553,9 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 
 	// 5. Timeline clicks (select message, click thread hint, or double-click to open thread)
 	if m.timelineRect.contains(mouse.X, mouse.Y) {
+		if m.cfg.CopyOnSelect {
+			m.sel = textSelection{dragging: true, startX: mouse.X, startY: mouse.Y, endX: mouse.X, endY: mouse.Y, bounds: m.timelineRect}
+		}
 		if idx, ok := m.timelineThreadY[mouse.Y]; ok && idx >= 0 && idx < len(m.messages) && m.activeChan != nil {
 			m.msgIdx = idx
 			return m.openThreadForMessage(m.messages[idx])
@@ -1232,7 +1590,12 @@ func (m *Model) openThreadForMessage(sel store.Message) (tea.Model, tea.Cmd) {
 	m.threadScroll = -1
 	m.setFocus(focusThread)
 	m.resizeComposer()
-	return m, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, tts, true)
+	var cmds []tea.Cmd
+	cmds = append(cmds, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, tts, true))
+	if th, ok := m.unreadThreadByKey[m.activeChan.TeamID+"/"+m.activeChan.ID+"/"+tts]; ok {
+		cmds = append(cmds, m.markThreadReadCmd(th))
+	}
+	return m, tea.Batch(cmds...)
 }
 
 func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
@@ -1247,6 +1610,13 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 	case modalHelp, modalImagePreview:
 		m.modal = modalNone
 		return m, nil
+
+	case modalSettings:
+		for _, r := range m.modalItemHits {
+			if r.contains(x, y) {
+				return m.handleSettingsClick(r.idx)
+			}
+		}
 
 	case modalConfirmQuit:
 		for _, r := range m.modalItemHits {
@@ -1273,6 +1643,9 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 				filtered := m.filteredChannels(m.modalInput.Value())
 				if r.idx >= 0 && r.idx < len(filtered) {
 					ch := filtered[r.idx]
+					if m.activeChan == nil || m.activeChan.ID != ch.ID {
+						m.pushNavHistory()
+					}
 					m.modal = modalNone
 					m.modalInput.Blur()
 					m.activeChan = &ch
@@ -1281,6 +1654,7 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 					m.threadTS = ""
 					m.threadScroll = -1
 					m.setFocus(focusTimeline)
+					m.resizeComposer()
 					return m, m.loadMessagesCmd(ch.TeamID, ch.ID, false)
 				}
 			}
@@ -1290,6 +1664,7 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 		for _, r := range m.modalItemHits {
 			if r.contains(x, y) && r.idx >= 0 && r.idx < len(m.searchRes) {
 				hit := m.searchRes[r.idx]
+				m.pushNavHistory()
 				m.modal = modalNone
 				m.modalInput.Blur()
 				m.setFocus(focusTimeline)
@@ -1424,6 +1799,38 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.pasteClipboardImageCmd()
 	}
 
+	if m.sidebarFiltering {
+		count := m.selectableSidebarCount()
+		switch key {
+		case "esc":
+			m.sidebarFiltering = false
+			m.sidebarFilter.Blur()
+			m.sidebarFilter.SetValue("")
+			m.sidebarIdx = 0
+			m.rebuildSidebarRows()
+			return m, nil
+		case "down", "ctrl+n", "ctrl+j":
+			if m.sidebarIdx < count-1 {
+				m.sidebarIdx++
+			}
+			return m, nil
+		case "up", "ctrl+p", "ctrl+k":
+			if m.sidebarIdx > 0 {
+				m.sidebarIdx--
+			}
+			return m, nil
+		case "enter":
+			m.sidebarFiltering = false
+			m.sidebarFilter.Blur()
+			return m, m.activateSelectedSidebarRow()
+		}
+		var cmd tea.Cmd
+		m.sidebarFilter, cmd = m.sidebarFilter.Update(msg)
+		m.sidebarIdx = 0
+		m.rebuildSidebarRows()
+		return m, cmd
+	}
+
 	if m.focus == focusComposer {
 		switch key {
 		case "esc":
@@ -1464,23 +1871,27 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.modal = modalHelp
 		return m, nil
+	case ",", "S":
+		m.modal = modalSettings
+		m.settingsIdx = 0
+		m.settingsMutedView = false
+		m.settingsMutedIdx = 0
+		return m, m.loadSettingsCmd()
 	case "i", "a":
 		m.setFocus(focusComposer)
 		return m, nil
 	case "U":
 		m.errLine = ""
-		m.statusLine = "Checking GitHub Releases for update…"
-		return m, m.selfUpdateCmd()
+		return m, tea.Batch(m.setStatus("Checking GitHub Releases for update…"), m.selfUpdateCmd())
 	case "u":
 		if !m.popoutMode {
 			m.unreadsOnly = !m.unreadsOnly
 			m.sidebarIdx = 0
 			m.rebuildSidebarRows()
 			if m.unreadsOnly {
-				m.statusLine = "Showing unread channels & DMs only (press u for All)"
-			} else {
-				m.statusLine = "Showing all channels & DMs (press u for Unreads only)"
+				return m, m.setStatus("Showing unread channels & DMs only (press u for All)")
 			}
+			return m, m.setStatus("Showing all channels & DMs (press u for Unreads only)")
 		}
 		return m, nil
 	case "[":
@@ -1490,9 +1901,21 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "/":
+		if m.focus == focusSidebar && !m.popoutMode {
+			m.sidebarFiltering = true
+			m.sidebarFilter.Focus()
+			return m, nil
+		}
 		m.searchRes = nil
 		m.searchRem = false
 		m.openModal(modalSearch, "Search local cache (Ctrl+R toggles remote Slack search)…")
+		return m, nil
+	case "F":
+		if m.sidebarShown && !m.popoutMode {
+			m.setFocus(focusSidebar)
+			m.sidebarFiltering = true
+			m.sidebarFilter.Focus()
+		}
 		return m, nil
 	case "tab":
 		m.cycleFocus(1)
@@ -1501,13 +1924,25 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.cycleFocus(-1)
 		return m, nil
 	case "esc":
-		if m.threadOpen && !m.popoutMode {
+		if m.focus == focusSidebar && strings.TrimSpace(m.sidebarFilter.Value()) != "" {
+			m.sidebarFilter.SetValue("")
+			m.sidebarIdx = 0
+			m.rebuildSidebarRows()
+			return m, nil
+		}
+		if m.threadOpen && m.opts.ThreadTS == "" {
 			m.threadOpen = false
 			m.threadTS = ""
+			m.threadScroll = -1
+			m.threadManualScroll = false
 			m.setFocus(focusTimeline)
 			m.resizeComposer()
 		}
 		return m, nil
+	case "b", "alt+left", "alt+[":
+		return m, m.navigateBack()
+	case "B", "alt+right", "alt+]":
+		return m, m.navigateForward()
 	case "w":
 		m.cycleWorkspace()
 		return m, m.loadBootstrapCmd()
@@ -1517,6 +1952,16 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.loadBootstrapCmd()
 	case "m":
+		if m.focus == focusSidebar {
+			if row := m.selectedSidebarRow(); row != nil && row.thread != nil {
+				return m, m.markThreadReadCmd(*row.thread)
+			}
+		}
+		if m.focus == focusThread && m.threadOpen && m.activeChan != nil && m.threadTS != "" {
+			if th, ok := m.unreadThreadByKey[m.activeChan.TeamID+"/"+m.activeChan.ID+"/"+m.threadTS]; ok {
+				return m, m.markThreadReadCmd(th)
+			}
+		}
 		var target *store.Channel
 		if m.focus == focusSidebar {
 			target = m.selectedSidebarChannel()
@@ -1546,11 +1991,11 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.activeChan.MentionCount = 0
 			}
 			m.rebuildSidebarRows()
-			m.statusLine = "Marked " + ch.DisplayName + " read"
-			return m, func() tea.Msg {
+			statusCmd := m.setStatus("Marked " + ch.DisplayName + " read")
+			return m, tea.Batch(statusCmd, func() tea.Msg {
 				err := m.client.Call(m.ctx, "mark_read", rpc.MarkReadParams{TeamID: ch.TeamID, Channel: ch.ID, Immediate: true}, nil)
 				return actionResultMsg{status: "Marked " + ch.DisplayName + " read", err: err, reInbox: true}
-			}
+			})
 		}
 	case "M":
 		var target *store.Channel
@@ -1562,28 +2007,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		if target != nil {
 			ch := *target
-			nextMuted := !ch.IsMuted
-			verb := "Muted"
-			if !nextMuted {
-				verb = "Unmuted"
-			}
-			// Optimistically update mute state so the channel disappears from Unreads immediately.
-			for i := range m.channels {
-				if m.channels[i].TeamID == ch.TeamID && m.channels[i].ID == ch.ID {
-					m.channels[i].IsMuted = nextMuted
-					m.channelByID[ch.ID] = m.channels[i]
-					break
-				}
-			}
-			if m.activeChan != nil && m.activeChan.ID == ch.ID {
-				m.activeChan.IsMuted = nextMuted
-			}
-			m.rebuildSidebarRows()
-			m.statusLine = verb + " " + ch.DisplayName
-			return m, func() tea.Msg {
-				err := m.client.Call(m.ctx, "mute", rpc.MuteParams{TeamID: ch.TeamID, Channel: ch.ID, Muted: nextMuted}, nil)
-				return actionResultMsg{status: verb + " " + ch.DisplayName, err: err, reInbox: true}
-			}
+			return m, m.setChannelMuted(ch, !ch.IsMuted)
 		}
 	case "A":
 		m.openModal(modalUpload, "Path to file to upload…")
@@ -1598,10 +2022,13 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			label := m.activeChan.DisplayName
 			if err := rex.PopOutTab(label, m.activeChan.TeamID, m.activeChan.ID, tts); err != nil {
-				m.errLine = err.Error()
-			} else {
-				m.statusLine = "Popped out " + m.activeChan.DisplayName + " to a Rex tab"
+				return m, m.setError(err.Error())
 			}
+			host := rex.TerminalHost()
+			if host == "" {
+				host = "terminal"
+			}
+			return m, m.setStatus("Popped out " + m.activeChan.DisplayName + " to a " + host + " tab")
 		}
 		return m, nil
 	case "f":
@@ -1612,10 +2039,13 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			label := m.activeChan.DisplayName
 			if err := rex.PopOutFloat(label, m.activeChan.TeamID, m.activeChan.ID, tts); err != nil {
-				m.errLine = err.Error()
-			} else {
-				m.statusLine = "Popped out " + m.activeChan.DisplayName + " as a floating Rex pane"
+				return m, m.setError(err.Error())
 			}
+			host := rex.TerminalHost()
+			if host == "" {
+				host = "terminal"
+			}
+			return m, m.setStatus("Popped out " + m.activeChan.DisplayName + " as a floating " + host + " pane")
 		}
 		return m, nil
 	}
@@ -1638,19 +2068,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if count > 0 {
 				m.sidebarIdx = count - 1
 			}
+		case "z", " ", "space":
+			m.toggleSidebarSection(m.selectedSidebarSectionKey())
 		case "enter", "l", "right":
-			if sel := m.selectedSidebarChannel(); sel != nil {
-				ch := *sel
-				if m.activeChan == nil || m.activeChan.ID != ch.ID {
-					m.timelineScroll = -1
-				}
-				m.activeChan = &ch
-				m.threadOpen = false
-				m.threadTS = ""
-				m.threadScroll = -1
-				m.setFocus(focusTimeline)
-				return m, m.loadMessagesCmd(ch.TeamID, ch.ID, false)
-			}
+			return m, m.activateSelectedSidebarRow()
 		}
 
 	case focusTimeline, focusThread:
@@ -1694,6 +2115,10 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 		} else if m.sidebarShown && !m.popoutMode {
 			m.setFocus(focusSidebar)
 		}
+	case "l", "right":
+		if m.focus == focusTimeline && m.threadOpen {
+			m.setFocus(focusThread)
+		}
 	case "t", "enter":
 		if m.focus == focusTimeline && m.activeChan != nil && *idx >= 0 && *idx < len(list) {
 			sel := list[*idx]
@@ -1706,7 +2131,12 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 			m.threadScroll = -1
 			m.setFocus(focusThread)
 			m.resizeComposer()
-			return m, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, tts, true)
+			var cmds []tea.Cmd
+			cmds = append(cmds, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, tts, true))
+			if th, ok := m.unreadThreadByKey[m.activeChan.TeamID+"/"+m.activeChan.ID+"/"+tts]; ok {
+				cmds = append(cmds, m.markThreadReadCmd(th))
+			}
+			return m, tea.Batch(cmds...)
 		}
 	case "+":
 		if m.selectedMessage() != nil {
@@ -1729,6 +2159,16 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 	case "o":
 		if sel := m.selectedMessage(); sel != nil {
 			return m, m.openSelectedMediaCmd(*sel)
+		}
+	case "y":
+		if sel := m.selectedMessage(); sel != nil {
+			text := extractMessageCopyText(*sel, m.userByID, m.channelByID, &m.styles)
+			return m, m.yankTextCmd(text, "message")
+		}
+	case "Y":
+		if sel := m.selectedMessage(); sel != nil {
+			text, label := extractMessageAltCopyText(*sel, m.userByID, m.channelByID, &m.styles)
+			return m, m.yankTextCmd(text, label)
 		}
 	case "v":
 		if sel := m.selectedMessage(); sel != nil {
@@ -1997,7 +2437,12 @@ func (m *Model) openModal(kind modalKind, placeholder string) {
 func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	if key == "esc" {
+		if m.modal == modalSettings && m.settingsMutedView {
+			m.settingsMutedView = false
+			return m, nil
+		}
 		m.modal = modalNone
+		m.settingsMutedView = false
 		m.modalInput.Blur()
 		return m, nil
 	}
@@ -2008,6 +2453,9 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modal = modalNone
 		}
 		return m, nil
+
+	case modalSettings:
+		return m.handleSettingsKey(key)
 
 	case modalImagePreview:
 		if key == "o" && m.previewPath != "" {
@@ -2066,10 +2514,14 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modalInput.Blur()
 			if m.switcherIdx >= 0 && m.switcherIdx < len(filtered) {
 				ch := filtered[m.switcherIdx]
+				if m.activeChan == nil || m.activeChan.ID != ch.ID {
+					m.pushNavHistory()
+				}
 				m.activeChan = &ch
 				m.threadOpen = false
 				m.threadTS = ""
 				m.setFocus(focusTimeline)
+				m.resizeComposer()
 				return m, m.loadMessagesCmd(ch.TeamID, ch.ID, false)
 			}
 			return m, nil
@@ -2097,6 +2549,7 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "enter":
 			if len(m.searchRes) > 0 && m.searchIdx < len(m.searchRes) && strings.TrimSpace(m.modalInput.Value()) != "" {
 				hit := m.searchRes[m.searchIdx]
+				m.pushNavHistory()
 				m.modal = modalNone
 				m.modalInput.Blur()
 				m.setFocus(focusTimeline)
@@ -2308,9 +2761,14 @@ func (m *Model) View() tea.View {
 	mainArea = clampLines(mainArea, bodyHeight)
 
 	footer := m.styles.statusBar.Width(m.width).MaxWidth(m.width).MaxHeight(1).Render(m.footerText())
-	frame := lipgloss.JoinVertical(lipgloss.Left, mainArea, footer)
+	frame := clampLines(lipgloss.JoinVertical(lipgloss.Left, mainArea, footer), m.height)
+	frameLines := strings.Split(frame, "\n")
+	m.lastScreenLines = frameLines
+	if m.sel.active {
+		frame = strings.Join(applySelectionHighlight(frameLines, m.sel), "\n")
+	}
 
-	v.SetContent(clampLines(frame, m.height))
+	v.SetContent(frame)
 	if len(m.frameImages) > 0 {
 		v.Images = append([]tea.Image(nil), m.frameImages...)
 	}
@@ -2332,7 +2790,7 @@ func (m *Model) footerText() string {
 	if m.errLine != "" {
 		return m.styles.errorText.Render("ERR: " + m.errLine)
 	}
-	if m.typingNotice != "" {
+	if m.typingNotice != "" && m.activeChan != nil && m.typingChanID == m.activeChan.ID {
 		return m.typingNotice
 	}
 	if m.statusLine != "" {
@@ -2347,164 +2805,101 @@ func (m *Model) footerText() string {
 	if m.latestVersion != "" {
 		prefix = m.styles.badgeUnread.Render("⬆ "+m.latestVersion+" available") + " (" + k("U") + " update) · "
 	}
-	return fmt.Sprintf("%s%s %s · %s jump · %s reply · %s thread · %s read · %s mute · %s react · %s help",
-		prefix, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("t"), k("m"), k("M"), k("+"), k("?"))
+	navHint := ""
+	if len(m.navBack) > 0 {
+		navHint += k("b") + " back · "
+	}
+	if len(m.navForward) > 0 {
+		navHint += k("B") + " fwd · "
+	}
+	return fmt.Sprintf("%s%s%s %s · %s jump · %s reply · %s copy · %s read · %s mute · %s settings · %s help",
+		prefix, navHint, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("y"), k("m"), k("M"), k(","), k("?"))
 }
 
-func (m *Model) renderSidebar(w, h int) string {
-	innerW := w - 4
-	innerH := h - 2
-	if innerH < 4 {
-		innerH = 4
+func (m *Model) currentNavLocation() (navLocation, bool) {
+	if m.activeChan == nil {
+		return navLocation{}, false
 	}
+	return navLocation{
+		teamID:      m.activeChan.TeamID,
+		channelID:   m.activeChan.ID,
+		displayName: m.activeChan.DisplayName,
+		threadOpen:  m.threadOpen,
+		threadTS:    m.threadTS,
+	}, true
+}
 
-	// Compact filter tab strip: [Unreads 12] All (rendered at screen Y = 1 inside top border).
-	unreadN := m.unreadChannelCount()
-	unreadTab := fmt.Sprintf("Unreads %d", unreadN)
-	allTab := "All"
-	var tabBar string
-	var unreadRendered, allRendered string
-	if m.unreadsOnly {
-		unreadRendered = m.styles.tabActive.Render(unreadTab)
-		allRendered = m.styles.tabInactive.Render(allTab)
+func (m *Model) pushNavHistory() {
+	loc, ok := m.currentNavLocation()
+	if !ok {
+		return
+	}
+	if len(m.navBack) > 0 && m.navBack[len(m.navBack)-1] == loc {
+		return
+	}
+	m.navBack = append(m.navBack, loc)
+	if len(m.navBack) > 50 {
+		m.navBack = m.navBack[len(m.navBack)-50:]
+	}
+	m.navForward = nil
+}
+
+func (m *Model) navigateToLocation(loc navLocation) tea.Cmd {
+	if ch, ok := m.channelByID[loc.channelID]; ok {
+		c := ch
+		m.activeChan = &c
 	} else {
-		unreadRendered = m.styles.tabInactive.Render(unreadTab)
-		allRendered = m.styles.tabActive.Render(allTab)
-	}
-	tabBar = unreadRendered + " " + allRendered
-	uw := lipgloss.Width(unreadRendered)
-	aw := lipgloss.Width(allRendered)
-	m.sidebarTabUnreads = clickRect{x1: 2, y1: 1, x2: 2 + uw, y2: 2}
-	m.sidebarTabAll = clickRect{x1: 3 + uw, y1: 1, x2: 3 + uw + aw, y2: 2}
-
-	lines := []string{tabBar, m.styles.divider.Render(strings.Repeat("─", innerW))}
-
-	if len(m.sidebarRows) == 0 {
-		if m.unreadsOnly {
-			lines = append(lines, "", m.styles.subtle.Render("✨ Inbox zero!"), m.styles.subtle.Render("Press u for All"))
-		} else {
-			lines = append(lines, "", m.styles.subtle.Render("No channels yet"))
+		m.activeChan = &store.Channel{
+			TeamID:      loc.teamID,
+			ID:          loc.channelID,
+			DisplayName: loc.displayName,
 		}
+	}
+	m.threadOpen = loc.threadOpen
+	m.threadTS = loc.threadTS
+	m.timelineScroll = -1
+	m.timelineManualScroll = false
+	m.threadScroll = -1
+	m.threadManualScroll = false
+	if loc.threadOpen {
+		m.setFocus(focusThread)
 	} else {
-		// Find visual row index of currently selected channel to keep it in scroll view.
-		selRowIdx := 0
-		curChan := 0
-		for i, r := range m.sidebarRows {
-			if r.channel != nil {
-				if curChan == m.sidebarIdx {
-					selRowIdx = i
-					break
-				}
-				curChan++
-			}
-		}
-
-		maxRows := innerH - len(lines)
-		if maxRows < 1 {
-			maxRows = 1
-		}
-		start := 0
-		if selRowIdx >= maxRows {
-			start = selRowIdx - maxRows + 1
-		}
-		end := start + maxRows
-		if end > len(m.sidebarRows) {
-			end = len(m.sidebarRows)
-		}
-
-		chanCounter := 0
-		for i := 0; i < start; i++ {
-			if m.sidebarRows[i].channel != nil {
-				chanCounter++
-			}
-		}
-
-		for i := start; i < end; i++ {
-			row := m.sidebarRows[i]
-			if row.channel == nil {
-				if len(lines) > 2 {
-					// Add subtle breathing room before sections when space allows.
-				}
-				lines = append(lines, m.styles.sectionTitle.Render(row.section))
-				continue
-			}
-
-			c := row.channel
-			isCursor := chanCounter == m.sidebarIdx
-			isActive := m.activeChan != nil && c.ID == m.activeChan.ID
-			screenY := 1 + len(lines) // top border (1) + lines emitted so far
-			m.sidebarHitY[screenY] = chanCounter
-			chanCounter++
-
-			badgeText := ""
-			badgeStyle := m.styles.badgeUnread
-			if c.MentionCount > 0 {
-				badgeText = fmt.Sprintf("@%d", c.MentionCount)
-				badgeStyle = m.styles.badgeMention
-			} else if _, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]; hasDraft {
-				badgeText = "✎"
-				badgeStyle = m.styles.badgeDraft
-			} else if c.UnreadCount > 0 && !c.IsMuted {
-				badgeText = fmt.Sprintf("%d", c.UnreadCount)
-			}
-
-			prefix := "  "
-			if isActive {
-				prefix = "▸ "
-			} else if c.IsMuted {
-				prefix = "🔇"
-			} else if c.UnreadCount > 0 {
-				prefix = "• "
-			}
-
-			prefixW := lipgloss.Width(prefix)
-			badgeW := lipgloss.Width(badgeText)
-			avail := innerW - prefixW - badgeW
-			if badgeW > 0 {
-				avail--
-			}
-			if avail < 4 {
-				avail = 4
-			}
-			name := ansi.Truncate(c.DisplayName, avail, "…")
-			nameW := lipgloss.Width(name)
-			pad := innerW - prefixW - nameW - badgeW
-			if pad < 0 {
-				pad = 0
-			}
-
-			if isCursor && m.focus == focusSidebar {
-				full := prefix + name + strings.Repeat(" ", pad) + badgeText
-				lines = append(lines, m.styles.itemSelected.Width(innerW).MaxWidth(innerW).Render(ansi.Truncate(full, innerW, "")))
-				continue
-			}
-
-			nameStyle := m.styles.itemNormal
-			switch {
-			case isActive:
-				nameStyle = m.styles.itemActive
-			case c.MentionCount > 0:
-				nameStyle = m.styles.itemMention
-			case c.UnreadCount > 0 && !c.IsMuted:
-				nameStyle = m.styles.itemUnread
-			case c.IsMuted:
-				nameStyle = m.styles.itemMuted
-			}
-
-			rendered := nameStyle.Render(prefix+name) + strings.Repeat(" ", pad)
-			if badgeText != "" {
-				rendered += badgeStyle.Render(badgeText)
-			}
-			lines = append(lines, ansi.Truncate(rendered, innerW, ""))
-		}
+		m.setFocus(focusTimeline)
 	}
+	m.resizeComposer()
+	return m.loadMessagesCmd(loc.teamID, loc.channelID, false)
+}
 
-	style := m.styles.sidebar
-	if m.focus == focusSidebar {
-		style = m.styles.sidebarFocused
+func (m *Model) navigateBack() tea.Cmd {
+	if len(m.navBack) == 0 {
+		return m.setStatus("No previous screen in history")
 	}
-	inner := clampLines(strings.Join(lines, "\n"), h-2)
-	return style.Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(inner)
+	prev := m.navBack[len(m.navBack)-1]
+	m.navBack = m.navBack[:len(m.navBack)-1]
+	if cur, ok := m.currentNavLocation(); ok {
+		m.navForward = append(m.navForward, cur)
+	}
+	label := prev.displayName
+	if label == "" {
+		label = prev.channelID
+	}
+	return tea.Batch(m.setStatus("← Back to "+label), m.navigateToLocation(prev))
+}
+
+func (m *Model) navigateForward() tea.Cmd {
+	if len(m.navForward) == 0 {
+		return m.setStatus("No forward screen in history")
+	}
+	next := m.navForward[len(m.navForward)-1]
+	m.navForward = m.navForward[:len(m.navForward)-1]
+	if cur, ok := m.currentNavLocation(); ok {
+		m.navBack = append(m.navBack, cur)
+	}
+	label := next.displayName
+	if label == "" {
+		label = next.channelID
+	}
+	return tea.Batch(m.setStatus("→ Forward to "+label), m.navigateToLocation(next))
 }
 
 func (m *Model) pasteClipboardImageCmd() tea.Cmd {
@@ -2616,7 +3011,7 @@ func (m *Model) queuePickerCustomEmojisCmd() tea.Cmd {
 }
 
 func (m *Model) queueCustomEmojisCmd(teamID string, names []string) tea.Cmd {
-	if len(names) == 0 {
+	if len(names) == 0 || !rex.SupportsKittyPlaceholders() {
 		return nil
 	}
 	var cmds []tea.Cmd
@@ -2960,12 +3355,21 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			if rx := FormatReactions(msg.Reactions); rx != "" {
 				msgBuf.WriteString("\n" + m.styles.reactionPill.Render(rx))
 			}
-			if msg.ReplyCount > 0 && msg.ThreadTS == msg.TS {
+			showThreadHints := threadHintY != nil
+			if showThreadHints && msg.ReplyCount > 0 && msg.ThreadTS == msg.TS {
 				label := "reply"
 				if msg.ReplyCount > 1 {
 					label = "replies"
 				}
-				msgBuf.WriteString("\n" + m.styles.threadHint.Render(fmt.Sprintf("↳ 🧵 %d %s  (press t)", msg.ReplyCount, label)))
+				if th, ok := m.unreadThreadByKey[msg.TeamID+"/"+msg.ChannelID+"/"+msg.TS]; ok && (th.UnreadCount > 0 || th.MentionCount > 0) {
+					unreadBadge := fmt.Sprintf("● %d new", max(th.UnreadCount, th.MentionCount))
+					if th.MentionCount > 0 {
+						unreadBadge = fmt.Sprintf("● @%d new", th.MentionCount)
+					}
+					msgBuf.WriteString("\n" + m.styles.itemMention.Render(fmt.Sprintf("↳ 🧵 %d %s · %s  (press t)", msg.ReplyCount, label, unreadBadge)))
+				} else {
+					msgBuf.WriteString("\n" + m.styles.threadHint.Render(fmt.Sprintf("↳ 🧵 %d %s  (press t)", msg.ReplyCount, label)))
+				}
 			}
 
 			entries = append(entries, renderedEntry{
@@ -2973,7 +3377,7 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 				dividers:       divs,
 				body:           m.styles.msgNormal.Render(msgBuf.String()),
 				avatarURL:      entryAvatarURL,
-				hasThreadReply: msg.ReplyCount > 0 && msg.ThreadTS == msg.TS,
+				hasThreadReply: showThreadHints && msg.ReplyCount > 0 && msg.ThreadTS == msg.TS,
 				slots:          slots,
 			})
 		}
@@ -3333,6 +3737,8 @@ func (m *Model) renderModal() string {
 			"",
 			"  Mouse          Click sidebar tabs/channels, messages (2x click = thread), composer, emojis",
 			"  u              Toggle sidebar: Unreads Only ↔ All Channels & DMs",
+			"  / (sidebar)/F  Neovim-style live sidebar filter (fuzzy match, Esc clears)",
+			"  z / Space      Collapse or expand sidebar section (or click section header)",
 			"  Ctrl+K         Quick switcher across all channels & DMs",
 			"  i / a          Focus message composer (Enter sends, Alt+Enter newline)",
 			"  Tab            Autocomplete @user, #channel, :emoji: (or cycle panes)",
@@ -3342,19 +3748,25 @@ func (m *Model) renderModal() string {
 			"  +              Visual emoji picker (react to selected message)",
 			"  Alt+E / Ctrl+O Visual emoji picker while composing (inserts emoji)",
 			"  e / d          Edit or delete selected message",
-			"  o              Open link, Huddle, or attachment via `rex open`",
-			"  v              Fullscreen Kitty image preview (images also render inline!)",
-			"  Ctrl+V / V     Paste screenshot directly from macOS clipboard",
+			"  y / Y          Yank (copy) message text (`y`) or link/quote (`Y`); or drag mouse to copy",
+			"  o              Open link, Huddle, or attachment (OS opener / rex open)",
+			"  v              Fullscreen image preview (Kitty Graphics or half-blocks fallback)",
+			"  Ctrl+V / V     Paste screenshot directly from clipboard (macOS / Linux)",
 			"  A / drag-drop  Drop screenshot or file anywhere on pane to upload",
-			"  m              Mark channel read (clears OSC 7501 badge)",
+			"  m              Mark channel read",
 			"  M              Mute / unmute channel (syncs to Slack & hides from Unreads)",
-			"  p / f          Pop out to Rex Tab (`p`) or Floating Pane (`f`)",
+			"  p / f          Pop out to Tab (`p`) or Floating Pane (`f`) [Rex/tmux/Zellij/Kitty]",
+			"  b / B          Navigate Back (`b` / Alt+←) or Forward (`B` / Alt+→)",
+			"  , / S          Open Settings screen (notifications, auto-update, cloud sync, copy-on-select)",
 			"  [              Toggle sidebar    |   w   Cycle workspace",
 			"  r              Refresh history   |   U   Update to latest release",
 			"  q              Quit",
 			"",
 			m.styles.subtle.Render("Press Esc or click to close"),
 		}, "\n")
+
+	case modalSettings:
+		content, relHits = m.renderSettingsModal()
 
 	case modalConfirmDelete:
 		content = "Delete selected Slack message?\n\nPress y / Enter to confirm, Esc to cancel."
