@@ -132,6 +132,9 @@ type (
 	clearErrMsg struct {
 		seq uint64
 	}
+	clearTypingMsg struct {
+		seq uint64
+	}
 	editorFinishedMsg struct {
 		text string
 		err  error
@@ -298,6 +301,9 @@ type Model struct {
 	errLine           string
 	errSeq            uint64
 	typingNotice      string
+	typingChanID      string
+	typingUserID      string
+	typingSeq         uint64
 	latestVersion     string
 	updateURL         string
 	cfg               config.Config
@@ -916,6 +922,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case clearTypingMsg:
+		if msg.seq == m.typingSeq {
+			m.typingNotice = ""
+			m.typingChanID = ""
+			m.typingUserID = ""
+		}
+		return m, nil
+
 	case clearErrMsg:
 		if msg.seq == m.errSeq {
 			m.errLine = ""
@@ -1049,6 +1063,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errLine = ""
 		ch := msg.channel
 		sameChan := m.activeChan != nil && m.activeChan.ID == ch.ID
+		if !sameChan && m.typingChanID != ch.ID {
+			m.typingNotice = ""
+			m.typingChanID = ""
+			m.typingUserID = ""
+		}
 		wasAtBottom := !sameChan || m.timelineScroll < 0
 		m.activeChan = &ch
 		m.messages = msg.messages
@@ -1280,6 +1299,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "inbox_changed", "auth_error", "connected", "draft_changed", "update_available", "users_changed":
 			cmds = append(cmds, m.loadBootstrapCmd())
 		case "message", "message_changed", "message_deleted", "reaction":
+			if ev.Type == "message" && ev.ChannelID == m.typingChanID && (m.typingUserID == "" || ev.UserID == m.typingUserID) {
+				m.typingNotice = ""
+				m.typingChanID = ""
+				m.typingUserID = ""
+			}
 			if m.activeChan != nil && ev.ChannelID == m.activeChan.ID {
 				cmds = append(cmds, m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, false))
 				if m.threadOpen && m.threadTS != "" {
@@ -1293,6 +1317,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					name = u.BestName()
 				}
 				m.typingNotice = name + " is typing…"
+				m.typingChanID = ev.ChannelID
+				m.typingUserID = ev.UserID
+				m.typingSeq++
+				seq := m.typingSeq
+				cmds = append(cmds, tea.Tick(5*time.Second, func(time.Time) tea.Msg {
+					return clearTypingMsg{seq: seq}
+				}))
 			}
 		}
 		return m, tea.Batch(cmds...)
@@ -2759,7 +2790,7 @@ func (m *Model) footerText() string {
 	if m.errLine != "" {
 		return m.styles.errorText.Render("ERR: " + m.errLine)
 	}
-	if m.typingNotice != "" {
+	if m.typingNotice != "" && m.activeChan != nil && m.typingChanID == m.activeChan.ID {
 		return m.typingNotice
 	}
 	if m.statusLine != "" {
@@ -3324,7 +3355,8 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			if rx := FormatReactions(msg.Reactions); rx != "" {
 				msgBuf.WriteString("\n" + m.styles.reactionPill.Render(rx))
 			}
-			if msg.ReplyCount > 0 && msg.ThreadTS == msg.TS {
+			showThreadHints := threadHintY != nil
+			if showThreadHints && msg.ReplyCount > 0 && msg.ThreadTS == msg.TS {
 				label := "reply"
 				if msg.ReplyCount > 1 {
 					label = "replies"
@@ -3345,7 +3377,7 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 				dividers:       divs,
 				body:           m.styles.msgNormal.Render(msgBuf.String()),
 				avatarURL:      entryAvatarURL,
-				hasThreadReply: msg.ReplyCount > 0 && msg.ThreadTS == msg.TS,
+				hasThreadReply: showThreadHints && msg.ReplyCount > 0 && msg.ThreadTS == msg.TS,
 				slots:          slots,
 			})
 		}

@@ -798,3 +798,67 @@ func TestAgnosticUnreadFeedThreadsAndChannels(t *testing.T) {
 		t.Fatalf("expected 'm' on unread thread in sidebar to mark it read (0 remaining), got %d", got)
 	}
 }
+
+func TestTypingNoticeExpiryAndThreadDrawerHidesReplyCount(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
+	ch1 := store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#general", Kind: "channel"}
+	ch2 := store.Channel{TeamID: "T1", ID: "C2", DisplayName: "#ops", Kind: "channel"}
+	m.channels = []store.Channel{ch1, ch2}
+	m.channelByID = map[string]store.Channel{"C1": ch1, "C2": ch2}
+	m.userByID["U1"] = store.User{ID: "U1", DisplayName: "Alice"}
+	m.activeChan = &ch1
+
+	// Typing event shows in footer for C1.
+	_, cmd := m.Update(daemonEventMsg{ev: rpc.Event{Type: "typing", TeamID: "T1", ChannelID: "C1", UserID: "U1"}})
+	if cmd == nil {
+		t.Fatalf("expected typing event to schedule auto-clear timer")
+	}
+	if !strings.Contains(m.footerText(), "Alice is typing") {
+		t.Fatalf("expected footer to show typing notice, got %q", m.footerText())
+	}
+
+	// Switching to C2 immediately hides C1's typing notice.
+	m.activeChan = &ch2
+	if strings.Contains(m.footerText(), "Alice is typing") {
+		t.Fatalf("expected switching channels to hide C1's typing notice, got %q", m.footerText())
+	}
+
+	// Back on C1, clearTypingMsg expires the notice cleanly.
+	m.activeChan = &ch1
+	m.Update(clearTypingMsg{seq: m.typingSeq})
+	if m.typingNotice != "" || strings.Contains(m.footerText(), "Alice is typing") {
+		t.Fatalf("expected clearTypingMsg to clear typing notice, got %q", m.typingNotice)
+	}
+
+	// Incoming message from typing user clears the notice immediately too.
+	m.Update(daemonEventMsg{ev: rpc.Event{Type: "typing", TeamID: "T1", ChannelID: "C1", UserID: "U1"}})
+	m.Update(daemonEventMsg{ev: rpc.Event{Type: "message", TeamID: "T1", ChannelID: "C1", UserID: "U1", TS: "1700005000.000100"}})
+	if m.typingNotice != "" {
+		t.Fatalf("expected message from typing user to clear typingNotice, got %q", m.typingNotice)
+	}
+
+	// Thread drawer must NOT render the "1 reply (press t)" hint inside the thread pane.
+	parent := store.Message{
+		TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", ThreadTS: "1700001000.000100",
+		AuthorName: "Alice", Text: "Parent message", ReplyCount: 1,
+	}
+	reply := store.Message{
+		TeamID: "T1", ChannelID: "C1", TS: "1700001100.000100", ThreadTS: "1700001000.000100",
+		AuthorName: "Bob", Text: "Reply inside thread",
+	}
+	m.messages = []store.Message{parent}
+	m.threadOpen = true
+	m.threadTS = parent.TS
+	m.threadMsgs = []store.Message{parent, reply}
+	m.msgCacheRev++
+
+	threadPane := ansi.Strip(m.renderThreadPane(80, 60, 30))
+	if strings.Contains(threadPane, "press t") || strings.Contains(threadPane, "1 reply") {
+		t.Fatalf("thread drawer should not show reply count / press t hint:\n%s", threadPane)
+	}
+	timelinePane := ansi.Strip(m.renderTimelinePane(0, 80, 30))
+	if !strings.Contains(timelinePane, "1 reply") {
+		t.Fatalf("main timeline should still show reply count hint:\n%s", timelinePane)
+	}
+}
