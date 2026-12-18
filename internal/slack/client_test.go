@@ -322,3 +322,34 @@ func TestSearchMessagesThreadTSAndHistoryAt(t *testing.T) {
 		t.Fatalf("ConversationsHistoryAt: %+v err=%v", msgs, err)
 	}
 }
+
+func TestStreamMessageRepliedPreservesParentText(t *testing.T) {
+	cl := NewClient("T1", "xoxc-test", "xoxd-cookie")
+	var got []StreamEvent
+	st := NewStream(cl, func(ev StreamEvent) {
+		got = append(got, ev)
+	}, nil)
+
+	payload := []byte(`{
+		"type": "message",
+		"subtype": "message_replied",
+		"channel": "C1",
+		"ts": "1700000100.000100",
+		"message": {
+			"ts": "1700000100.000100",
+			"thread_ts": "1700000100.000100",
+			"user": "U1",
+			"text": "Original parent question",
+			"reply_count": 3,
+			"latest_reply": "1700000200.000200"
+		}
+	}`)
+	st.handleRawFrame(context.Background(), payload)
+
+	if len(got) != 1 || got[0].Type != "message_changed" || got[0].Message == nil {
+		t.Fatalf("expected message_changed event for message_replied, got %+v", got)
+	}
+	if got[0].Message.Text != "Original parent question" || got[0].Message.ReplyCount != 3 || got[0].Message.LatestReply != "1700000200.000200" {
+		t.Fatalf("unexpected converted parent message: %+v", got[0].Message)
+	}
+}

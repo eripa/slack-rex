@@ -147,10 +147,13 @@ type (
 		err              error
 	}
 	actionResultMsg struct {
-		status  string
-		err     error
-		reload  bool
-		reInbox bool
+		status        string
+		err           error
+		reload        bool
+		reInbox       bool
+		restoreText   string
+		restoreEditTS string
+		restoreFiles  []string
 	}
 	daemonEventMsg struct {
 		ev rpc.Event
@@ -1124,12 +1127,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Batch(cmds...)
 			}
 		}
-		if m.activeChan != nil && len(m.messages) > 0 {
-			if avCmd := m.queueAvatarsCmd(m.activeChan.TeamID, m.messages); avCmd != nil {
-				cmds = append(cmds, avCmd)
+		if m.activeChan != nil {
+			if fresh, ok := m.channelByID[m.activeChan.ID]; ok {
+				if fresh.LatestTS != "" && (len(m.messages) == 0 || m.messages[len(m.messages)-1].TS < fresh.LatestTS) {
+					cmds = append(cmds, m.loadMessagesCmd(fresh.TeamID, fresh.ID, false))
+				}
+			}
+			if len(m.messages) > 0 {
+				if avCmd := m.queueAvatarsCmd(m.activeChan.TeamID, m.messages); avCmd != nil {
+					cmds = append(cmds, avCmd)
+				}
 			}
 		}
-		m.statusLine = ""
 		return m, tea.Batch(cmds...)
 
 	case messagesLoadedMsg:
@@ -1306,7 +1315,25 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case actionResultMsg:
 		if msg.err != nil {
-			return m, m.setError(msg.err.Error())
+			restored := false
+			if (msg.restoreText != "" || len(msg.restoreFiles) > 0) && strings.TrimSpace(m.composer.Value()) == "" {
+				if msg.restoreText != "" {
+					m.composer.SetValue(msg.restoreText)
+				}
+				if msg.restoreEditTS != "" {
+					m.editingTS = msg.restoreEditTS
+				}
+				if len(msg.restoreFiles) > 0 {
+					m.pendingFiles = append(m.pendingFiles, msg.restoreFiles...)
+				}
+				m.setFocus(focusComposer)
+				restored = true
+			}
+			errText := msg.err.Error()
+			if restored {
+				errText = "Send failed (message restored): " + errText
+			}
+			return m, m.setError(errText)
 		}
 		m.errLine = ""
 		var cmds []tea.Cmd
@@ -1438,7 +1465,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch ev.Type {
 		case "presence_changed":
 			cmds = append(cmds, m.loadPresenceCmd())
-		case "inbox_changed", "auth_error", "connected", "draft_changed", "update_available", "users_changed":
+		case "connected":
+			cmds = append(cmds, m.loadBootstrapCmd())
+			if m.activeChan != nil {
+				cmds = append(cmds, m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, true))
+				if m.threadOpen && m.threadTS != "" {
+					cmds = append(cmds, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, m.threadTS, true))
+				}
+			}
+		case "inbox_changed", "auth_error", "draft_changed", "update_available", "users_changed":
 			cmds = append(cmds, m.loadBootstrapCmd())
 		case "navigate":
 			if !m.popoutMode && ev.ChannelID != "" {
@@ -2174,10 +2209,23 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.cycleWorkspace()
 		return m, m.loadBootstrapCmd()
 	case "r":
-		if m.activeChan != nil {
-			return m, tea.Batch(m.loadBootstrapCmd(), m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, true))
+		cmds := []tea.Cmd{
+			m.setStatus("Syncing with Slack…"),
+			func() tea.Msg {
+				ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
+				defer cancel()
+				_ = m.client.Call(ctx, "sync", nil, nil)
+				return actionResultMsg{status: "Synced", reInbox: true}
+			},
+			m.loadBootstrapCmd(),
 		}
-		return m, m.loadBootstrapCmd()
+		if m.activeChan != nil {
+			cmds = append(cmds, m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, true))
+			if m.threadOpen && m.threadTS != "" {
+				cmds = append(cmds, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, m.threadTS, true))
+			}
+		}
+		return m, tea.Batch(cmds...)
 	case "m":
 		if m.focus == focusSidebar {
 			if row := m.selectedSidebarRow(); row != nil && row.thread != nil {
@@ -2543,7 +2591,8 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 		m.pendingFiles = nil
 		m.composer.SetValue("")
 		m.setFocus(focusTimeline)
-		return m, func() tea.Msg {
+		sendingCmd := m.setStatus("Uploading…")
+		return m, tea.Batch(sendingCmd, func() tea.Msg {
 			for i, fp := range files {
 				comment := ""
 				if i == 0 {
@@ -2556,7 +2605,7 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 					FilePath: fp,
 					Comment:  comment,
 				}, nil); err != nil {
-					return actionResultMsg{err: err}
+					return actionResultMsg{err: err, restoreText: rawVal, restoreFiles: files[i:]}
 				}
 			}
 			label := filepath.Base(files[0])
@@ -2564,7 +2613,7 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 				label = fmt.Sprintf("%d files", len(files))
 			}
 			return actionResultMsg{status: "Uploaded " + label + " to " + ch.DisplayName, reload: true}
-		}
+		})
 	}
 
 	if text == "" {
@@ -2576,15 +2625,16 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 		m.editingTS = ""
 		m.composer.SetValue("")
 		m.setFocus(focusTimeline)
-		return m, func() tea.Msg {
+		sendingCmd := m.setStatus("Saving edit…")
+		return m, tea.Batch(sendingCmd, func() tea.Msg {
 			err := m.client.Call(m.ctx, "edit", rpc.EditParams{
 				TeamID:  ch.TeamID,
 				Channel: ch.ID,
 				TS:      editTS,
 				Text:    text,
 			}, nil)
-			return actionResultMsg{status: "Edited message", err: err, reload: true}
-		}
+			return actionResultMsg{status: "Edited message", err: err, reload: true, restoreText: rawVal, restoreEditTS: editTS}
+		})
 	}
 
 	m.composer.SetValue("")
@@ -2599,7 +2649,8 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 	} else {
 		m.setFocus(focusTimeline)
 	}
-	return m, func() tea.Msg {
+	sendingCmd := m.setStatus("Sending…")
+	return m, tea.Batch(sendingCmd, func() tea.Msg {
 		err := m.client.Call(m.ctx, "send", rpc.SendParams{
 			TeamID:   ch.TeamID,
 			Channel:  ch.ID,
@@ -2613,8 +2664,8 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 				ThreadTS: tts,
 			}, nil)
 		}
-		return actionResultMsg{status: "Sent to " + ch.DisplayName, err: err, reload: true, reInbox: true}
-	}
+		return actionResultMsg{status: "Sent to " + ch.DisplayName, err: err, reload: true, reInbox: true, restoreText: rawVal}
+	})
 }
 
 func (m *Model) openExternalEditorCmd() tea.Cmd {

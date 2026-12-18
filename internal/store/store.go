@@ -908,8 +908,8 @@ func (s *Store) UpsertMessage(m Message) error {
 			thread_ts=CASE WHEN excluded.thread_ts != '' THEN excluded.thread_ts ELSE messages.thread_ts END,
 			user_id=CASE WHEN excluded.user_id != '' THEN excluded.user_id ELSE messages.user_id END,
 			username=CASE WHEN excluded.username != '' THEN excluded.username ELSE messages.username END,
-			text=excluded.text,
-			subtype=excluded.subtype,
+			text=CASE WHEN excluded.text != '' OR excluded.edited_ts != '' THEN excluded.text ELSE messages.text END,
+			subtype=CASE WHEN excluded.subtype != '' THEN excluded.subtype ELSE messages.subtype END,
 			edited_ts=CASE WHEN excluded.edited_ts != '' THEN excluded.edited_ts ELSE messages.edited_ts END,
 			reply_count=CASE WHEN excluded.reply_count > messages.reply_count THEN excluded.reply_count ELSE messages.reply_count END,
 			latest_reply=CASE WHEN excluded.latest_reply > messages.latest_reply THEN excluded.latest_reply ELSE messages.latest_reply END,
@@ -931,6 +931,25 @@ func (s *Store) UpsertMessage(m Message) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// BumpThreadReply increments a parent message's reply_count and latest_reply when a new
+// live reply arrives via WebSocket or local send.
+func (s *Store) BumpThreadReply(teamID, channelID, threadTS, replyTS string) error {
+	if threadTS == "" || replyTS == "" || replyTS == threadTS {
+		return nil
+	}
+	_, err := s.db.Exec(`
+		UPDATE messages
+		SET reply_count = CASE
+			WHEN latest_reply < ? THEN reply_count + 1
+			WHEN reply_count = 0 THEN 1
+			ELSE reply_count
+		END,
+		latest_reply = CASE WHEN ? > latest_reply THEN ? ELSE latest_reply END
+		WHERE team_id = ? AND channel_id = ? AND ts = ?
+	`, replyTS, replyTS, replyTS, teamID, channelID, threadTS)
+	return err
 }
 
 // DeleteMessage deletes a message from cache and FTS index.

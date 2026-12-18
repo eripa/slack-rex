@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -54,16 +55,25 @@ func NewStream(client *Client, onEvent func(StreamEvent), onReconnectSync func(c
 
 // Run blocks until ctx is cancelled, automatically reconnecting with exponential backoff.
 func (s *Stream) Run(ctx context.Context) {
-	backoff := 2 * time.Second
+	const minBackoff = 2 * time.Second
 	const maxBackoff = 60 * time.Second
+	backoff := minBackoff
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		started := time.Now()
 		err := s.connectOnce(ctx)
 		if ctx.Err() != nil {
 			return
+		}
+		// Reset backoff if the session stayed connected long enough to be considered healthy.
+		if time.Since(started) > 20*time.Second {
+			backoff = minBackoff
+		}
+		if err != nil {
+			log.Printf("slack ws (%s) disconnected: %v (reconnecting in %s)", s.client.TeamID(), err, backoff)
 		}
 		if errors.Is(err, ErrAuthExpired) {
 			s.emit(StreamEvent{
@@ -72,13 +82,6 @@ func (s *Stream) Run(ctx context.Context) {
 				Error:  err.Error(),
 			})
 			backoff = 30 * time.Second
-		} else {
-			if backoff < maxBackoff {
-				backoff *= 2
-				if backoff > maxBackoff {
-					backoff = maxBackoff
-				}
-			}
 		}
 
 		t := time.NewTimer(backoff)
@@ -87,6 +90,13 @@ func (s *Stream) Run(ctx context.Context) {
 			t.Stop()
 			return
 		case <-t.C:
+		}
+
+		if !errors.Is(err, ErrAuthExpired) && backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
 		}
 	}
 }
@@ -132,20 +142,28 @@ func (s *Stream) connectOnce(ctx context.Context) error {
 		_ = conn.Close()
 	}()
 
-	// Periodic ping keepalive.
+	// Periodic ping keepalive + fast wake-from-sleep detection.
 	pingDone := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(25 * time.Second)
+		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
+		lastTick := time.Now()
 		for {
 			select {
 			case <-pingDone:
 				return
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case now := <-ticker.C:
+				slept := now.Sub(lastTick) > 35*time.Second
+				lastTick = now
+				if slept {
+					// System likely woke from sleep; force immediate reconnect so we never sit on a half-open TCP socket.
+					_ = conn.Close()
+					return
+				}
 				id := s.pingID.Add(1)
-				if err := s.writeJSON(map[string]any{"id": id, "type": "ping", "time": time.Now().Unix()}); err != nil {
+				if err := s.writeJSON(map[string]any{"id": id, "type": "ping", "time": now.Unix()}); err != nil {
 					_ = conn.Close()
 					return
 				}
@@ -155,7 +173,7 @@ func (s *Stream) connectOnce(ctx context.Context) error {
 	defer close(pingDone)
 
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
 		_, payload, err := conn.ReadMessage()
 		if err != nil {
 			return err
@@ -260,7 +278,7 @@ func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 
 	case "message":
 		switch envelope.Subtype {
-		case "message_changed":
+		case "message_changed", "message_replied":
 			var inner rawMessage
 			if err := json.Unmarshal(envelope.Message, &inner); err == nil && inner.TS != "" {
 				msg := convertRawMessage(teamID, envelope.Channel, inner)
