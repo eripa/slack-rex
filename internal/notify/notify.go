@@ -238,9 +238,32 @@ func shellQuoteCommand(argv []string) string {
 	}
 	parts := make([]string, 0, len(argv))
 	for _, arg := range argv {
-		parts = append(parts, "'"+strings.ReplaceAll(arg, "'", `'\''`)+"'")
+		if isBareShellSafe(arg) {
+			parts = append(parts, arg)
+		} else {
+			parts = append(parts, "'"+strings.ReplaceAll(arg, "'", `'\''`)+"'")
+		}
 	}
 	return strings.Join(parts, " ")
+}
+
+func isBareShellSafe(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '/', '.', '_', '-', ':', '@', '=':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func cleanText(s string, maxRunes int) string {

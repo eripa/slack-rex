@@ -69,7 +69,7 @@ func TestBuildTerminalNotifierArgs(t *testing.T) {
 	if !strings.Contains(joined, "-activate | com.superlogical.rex") {
 		t.Fatalf("expected activate bundle ID flag, got %s", joined)
 	}
-	if !strings.Contains(joined, `'/path/with space/slack-rex' 'jump' '--team' 'T1' '--channel' 'C1' '--thread' '1700.1' '--ts' '1700.2'`) {
+	if !strings.Contains(joined, `'/path/with space/slack-rex' jump --team T1 --channel C1 --thread 1700.1 --ts 1700.2`) {
 		t.Fatalf("expected safely quoted -execute command, got %s", joined)
 	}
 }
