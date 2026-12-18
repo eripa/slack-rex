@@ -17,6 +17,8 @@ type Config struct {
 	MutedChannels      []string `json:"muted_channels,omitempty"`
 	MarkReadDebounceS  int      `json:"mark_read_debounce_s"`
 	AutoUpdate         bool     `json:"auto_update,omitempty"`
+	CopyOnSelect       bool     `json:"copy_on_select"`
+	UnreadsOnly        bool     `json:"unreads_only"`
 	CloudSyncDir       string   `json:"cloud_sync_dir,omitempty"`
 	CloudSyncIntervalM int      `json:"cloud_sync_interval_m,omitempty"`
 }
@@ -58,10 +60,13 @@ func DetectGoogleDriveDir() (string, bool) {
 // DefaultConfig returns sensible defaults tuned for low-noise Rex notifications.
 func DefaultConfig() Config {
 	return Config{
-		NotifyDMs:         true,
-		NotifyMentions:    true,
-		NotifyThreads:     true,
-		MarkReadDebounceS: 3,
+		NotifyDMs:          true,
+		NotifyMentions:     true,
+		NotifyThreads:      true,
+		MarkReadDebounceS:  3,
+		CopyOnSelect:       true,
+		UnreadsOnly:        true,
+		CloudSyncIntervalM: 15,
 	}
 }
 

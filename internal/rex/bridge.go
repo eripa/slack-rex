@@ -197,3 +197,35 @@ func RenderKittyPlaceholderGrid(id uint32, cols, rows int) string {
 func DeleteAllKittyImages() string {
 	return "\x1b_Ga=d,d=a,q=2\x1b\\"
 }
+
+// EncodeOSC52 formats an OSC 52 clipboard write sequence supported by Rex, Ghostty, Kitty,
+// iTerm2, and SSH sessions.
+func EncodeOSC52(text string) string {
+	return "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(text)) + "\x1b\\"
+}
+
+// CopyClipboard writes text to the local OS clipboard (pbcopy on macOS, wl-copy/xclip/xsel
+// on Linux) and returns the OSC 52 sequence so remote terminals also receive it.
+func CopyClipboard(text string) (string, error) {
+	osc52 := EncodeOSC52(text)
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("pbcopy")
+	default:
+		if _, err := exec.LookPath("wl-copy"); err == nil {
+			cmd = exec.Command("wl-copy")
+		} else if _, err := exec.LookPath("xclip"); err == nil {
+			cmd = exec.Command("xclip", "-selection", "clipboard")
+		} else if _, err := exec.LookPath("xsel"); err == nil {
+			cmd = exec.Command("xsel", "--clipboard", "--input")
+		}
+	}
+	if cmd != nil {
+		cmd.Stdin = strings.NewReader(text)
+		if err := cmd.Run(); err != nil {
+			return osc52, err
+		}
+	}
+	return osc52, nil
+}

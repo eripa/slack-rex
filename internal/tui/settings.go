@@ -1,0 +1,260 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/kvkenyon/slack-rex/internal/config"
+	"github.com/kvkenyon/slack-rex/internal/service"
+)
+
+type settingsItem struct {
+	id    string
+	label string
+	value string
+	hint  string
+}
+
+type settingsLoadedMsg struct {
+	cfg config.Config
+	svc service.Info
+	err error
+}
+
+type settingsSavedMsg struct {
+	cfg    config.Config
+	status string
+	err    error
+}
+
+func (m *Model) loadSettingsCmd() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+		defer cancel()
+		cfg := config.DefaultConfig()
+		err := m.client.Call(ctx, "config_get", nil, &cfg)
+		svc, _ := service.Status()
+		return settingsLoadedMsg{cfg: cfg, svc: svc, err: err}
+	}
+}
+
+func (m *Model) saveSettingsCmd(cfg config.Config, status string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
+		defer cancel()
+		var saved config.Config
+		if err := m.client.Call(ctx, "config_set", cfg, &saved); err != nil {
+			return settingsSavedMsg{cfg: cfg, err: err}
+		}
+		return settingsSavedMsg{cfg: saved, status: status}
+	}
+}
+
+func (m *Model) settingsItems() []settingsItem {
+	onOff := func(b bool) string {
+		if b {
+			return "ON"
+		}
+		return "OFF"
+	}
+	sidebarMode := "All Channels & DMs"
+	if m.cfg.UnreadsOnly {
+		sidebarMode = "Unreads Only"
+	}
+	cloudLabel := "Disabled"
+	if m.cfg.CloudSyncDir != "" {
+		if d, ok := config.DetectICloudDir(); ok && m.cfg.CloudSyncDir == d {
+			cloudLabel = "iCloud Drive"
+		} else if d, ok := config.DetectGoogleDriveDir(); ok && m.cfg.CloudSyncDir == d {
+			cloudLabel = "Google Drive"
+		} else {
+			cloudLabel = m.cfg.CloudSyncDir
+		}
+	}
+	svcLabel := "not installed"
+	if m.svcInfo.Installed && m.svcInfo.Running {
+		svcLabel = fmt.Sprintf("%s (running, pid %d)", m.svcInfo.Manager, m.svcInfo.PID)
+	} else if m.svcInfo.Installed {
+		svcLabel = fmt.Sprintf("%s (stopped)", m.svcInfo.Manager)
+	} else if m.svcInfo.Manager != "" {
+		svcLabel = m.svcInfo.Manager + " (not installed)"
+	}
+
+	items := []settingsItem{
+		{id: "copy_on_select", label: "Copy on mouse drag", value: onOff(m.cfg.CopyOnSelect), hint: "Drag text to copy via OSC 52 + clipboard"},
+		{id: "unreads_only", label: "Default sidebar view", value: sidebarMode, hint: "Applies now and on next launch"},
+		{id: "notify_dms", label: "Notify on DMs", value: onOff(m.cfg.NotifyDMs), hint: "Rex OSC 7501 attention pills for DMs"},
+		{id: "notify_mentions", label: "Notify on @mentions", value: onOff(m.cfg.NotifyMentions), hint: "Rex OSC 7501 pills for mentions"},
+		{id: "notify_threads", label: "Notify on threads", value: onOff(m.cfg.NotifyThreads), hint: "Thread activity alerts"},
+		{id: "debounce", label: "Mark-read debounce", value: fmt.Sprintf("%ds", m.cfg.MarkReadDebounceS), hint: "Delay before syncing read cursors"},
+		{id: "auto_update", label: "Auto-update daemon", value: onOff(m.cfg.AutoUpdate), hint: "Auto-install new GitHub Releases every 6h"},
+		{id: "cloud_sync", label: "Cloud DB snapshot sync", value: cloudLabel, hint: "Safe WAL-free VACUUM INTO snapshots"},
+		{id: "cloud_push", label: "Push cloud snapshot now", value: "Run →", hint: "Save compacted cache-snapshot.db now"},
+		{id: "check_update", label: "Check for updates now", value: "Run →", hint: "Check & install latest GitHub Release"},
+		{id: "service_action", label: "Background OS daemon", value: svcLabel, hint: "Enter to install or restart service"},
+	}
+	return items
+}
+
+func (m *Model) activateSettingsItem(idx int) (tea.Model, tea.Cmd) {
+	items := m.settingsItems()
+	if idx < 0 || idx >= len(items) {
+		return m, nil
+	}
+	it := items[idx]
+	cfg := m.cfg
+
+	switch it.id {
+	case "copy_on_select":
+		cfg.CopyOnSelect = !cfg.CopyOnSelect
+		m.cfg = cfg
+		return m, m.saveSettingsCmd(cfg, fmt.Sprintf("Copy on mouse drag: %v", cfg.CopyOnSelect))
+	case "unreads_only":
+		cfg.UnreadsOnly = !cfg.UnreadsOnly
+		m.cfg = cfg
+		m.unreadsOnly = cfg.UnreadsOnly
+		m.sidebarIdx = 0
+		m.rebuildSidebarRows()
+		mode := "All"
+		if cfg.UnreadsOnly {
+			mode = "Unreads Only"
+		}
+		return m, m.saveSettingsCmd(cfg, "Default sidebar view: "+mode)
+	case "notify_dms":
+		cfg.NotifyDMs = !cfg.NotifyDMs
+		m.cfg = cfg
+		return m, m.saveSettingsCmd(cfg, fmt.Sprintf("DM notifications: %v", cfg.NotifyDMs))
+	case "notify_mentions":
+		cfg.NotifyMentions = !cfg.NotifyMentions
+		m.cfg = cfg
+		return m, m.saveSettingsCmd(cfg, fmt.Sprintf("Mention notifications: %v", cfg.NotifyMentions))
+	case "notify_threads":
+		cfg.NotifyThreads = !cfg.NotifyThreads
+		m.cfg = cfg
+		return m, m.saveSettingsCmd(cfg, fmt.Sprintf("Thread notifications: %v", cfg.NotifyThreads))
+	case "debounce":
+		steps := []int{0, 1, 3, 5, 10}
+		next := steps[0]
+		for i, v := range steps {
+			if v == cfg.MarkReadDebounceS && i+1 < len(steps) {
+				next = steps[i+1]
+				break
+			}
+		}
+		cfg.MarkReadDebounceS = next
+		m.cfg = cfg
+		return m, m.saveSettingsCmd(cfg, fmt.Sprintf("Mark-read debounce: %ds", next))
+	case "auto_update":
+		cfg.AutoUpdate = !cfg.AutoUpdate
+		m.cfg = cfg
+		return m, m.saveSettingsCmd(cfg, fmt.Sprintf("Daemon auto-update: %v", cfg.AutoUpdate))
+	case "cloud_sync":
+		var candidates []string
+		candidates = append(candidates, "")
+		if d, ok := config.DetectICloudDir(); ok {
+			candidates = append(candidates, d)
+		}
+		if d, ok := config.DetectGoogleDriveDir(); ok {
+			candidates = append(candidates, d)
+		}
+		if cfg.CloudSyncDir != "" {
+			found := false
+			for _, c := range candidates {
+				if c == cfg.CloudSyncDir {
+					found = true
+					break
+				}
+			}
+			if !found {
+				candidates = append(candidates, cfg.CloudSyncDir)
+			}
+		}
+		nextDir := ""
+		for i, c := range candidates {
+			if c == cfg.CloudSyncDir {
+				nextDir = candidates[(i+1)%len(candidates)]
+				break
+			}
+		}
+		cfg.CloudSyncDir = nextDir
+		m.cfg = cfg
+		label := "disabled"
+		if nextDir != "" {
+			label = nextDir
+		}
+		return m, m.saveSettingsCmd(cfg, "Cloud snapshot sync: "+label)
+	case "cloud_push":
+		dir := m.cfg.CloudSyncDir
+		return m, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
+			defer cancel()
+			var res map[string]any
+			if err := m.client.Call(ctx, "cloud_sync", map[string]string{"action": "push", "dir": dir}, &res); err != nil {
+				return actionResultMsg{err: err}
+			}
+			return actionResultMsg{status: fmt.Sprintf("Saved cloud snapshot to %v", res["path"])}
+		}
+	case "check_update":
+		m.modal = modalNone
+		return m, tea.Batch(m.setStatus("Checking GitHub Releases for update…"), m.selfUpdateCmd())
+	case "service_action":
+		installed := m.svcInfo.Installed
+		return m, func() tea.Msg {
+			if installed {
+				if err := service.Restart(); err != nil {
+					return actionResultMsg{err: err}
+				}
+				return actionResultMsg{status: "Restarted OS background daemon"}
+			}
+			paths, err := config.ResolvePaths()
+			if err != nil {
+				return actionResultMsg{err: err}
+			}
+			info, err := service.Install("", paths.LogPath)
+			if err != nil {
+				return actionResultMsg{err: err}
+			}
+			return actionResultMsg{status: fmt.Sprintf("Installed %s service (pid %d)", info.Manager, info.PID)}
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) renderSettingsModal() (string, []clickRect) {
+	items := m.settingsItems()
+	if m.settingsIdx >= len(items) {
+		m.settingsIdx = len(items) - 1
+	}
+	if m.settingsIdx < 0 {
+		m.settingsIdx = 0
+	}
+
+	var rows []string
+	var relHits []clickRect
+	rows = append(rows,
+		m.styles.header.Render("Settings"),
+		m.styles.subtle.Render("j/k navigate · Enter/Space toggle · Esc close"),
+		"",
+	)
+	for i, it := range items {
+		lineY := len(rows)
+		val := it.value
+		if len(val) > 30 {
+			val = "…" + val[len(val)-29:]
+		}
+		rowText := fmt.Sprintf("%-26s  %s", it.label, val)
+		if i == m.settingsIdx {
+			rows = append(rows, m.styles.itemSelected.Render("▸ "+rowText))
+		} else {
+			rows = append(rows, "  "+m.styles.itemNormal.Render(fmt.Sprintf("%-26s  ", it.label))+m.styles.statusKey.Render(val))
+		}
+		relHits = append(relHits, clickRect{x1: 0, y1: lineY, x2: 64, y2: lineY + 1, idx: i})
+	}
+	if m.settingsIdx >= 0 && m.settingsIdx < len(items) {
+		rows = append(rows, "", m.styles.subtle.Render(items[m.settingsIdx].hint))
+	}
+	return strings.Join(rows, "\n"), relHits
+}

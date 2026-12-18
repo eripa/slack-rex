@@ -640,9 +640,12 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			Dir    string `json:"dir,omitempty"`
 		}
 		_ = json.Unmarshal(raw, &p)
+		d.mu.RLock()
+		defaultSyncDir := d.cfg.CloudSyncDir
+		d.mu.RUnlock()
 		syncDir := p.Dir
 		if syncDir == "" {
-			syncDir = d.cfg.CloudSyncDir
+			syncDir = defaultSyncDir
 		}
 		if syncDir == "" {
 			return nil, errors.New("cloud sync directory is not configured; run `slack-rex cloud setup --icloud|--gdrive|--dir <path>`")
@@ -662,6 +665,35 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			}
 			return map[string]any{"path": snapPath, "ok": true}, nil
 		}
+
+	case "config_get":
+		d.mu.RLock()
+		cfgCopy := d.cfg
+		d.mu.RUnlock()
+		return cfgCopy, nil
+
+	case "config_set":
+		var nextCfg config.Config
+		if err := json.Unmarshal(raw, &nextCfg); err != nil {
+			return nil, err
+		}
+		if nextCfg.MarkReadDebounceS < 0 {
+			nextCfg.MarkReadDebounceS = 0
+		}
+		if nextCfg.CloudSyncIntervalM <= 0 {
+			nextCfg.CloudSyncIntervalM = 15
+		}
+		d.mu.Lock()
+		// Preserve muted channels list if caller omitted it.
+		if nextCfg.MutedChannels == nil {
+			nextCfg.MutedChannels = d.cfg.MutedChannels
+		}
+		d.cfg = nextCfg
+		d.mu.Unlock()
+		if err := config.Save(d.paths.ConfigPath, nextCfg); err != nil {
+			return nil, err
+		}
+		return nextCfg, nil
 
 	case "workspaces":
 		return d.store.ListWorkspaces()

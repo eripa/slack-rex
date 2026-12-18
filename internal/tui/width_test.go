@@ -434,3 +434,91 @@ func TestNavigationBackAndForwardFromSearchJump(t *testing.T) {
 		t.Fatalf("expected forward to return to #general, got %+v", m.activeChan)
 	}
 }
+
+func TestAutoClearStatusYankSelectionAndSettings(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	ch := store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#engineering", Kind: "channel"}
+	m.channels = []store.Channel{ch}
+	m.channelByID["C1"] = ch
+	m.activeChan = &ch
+	m.userByID["U1"] = store.User{ID: "U1", DisplayName: "Alice"}
+	m.messages = []store.Message{
+		{TS: "1797520001.000100", UserID: "U1", AuthorName: "Alice", Text: "Hello <@U1> see https://example.com/pr/9"},
+	}
+	m.focus = focusTimeline
+
+	// 1. Auto-clearing status toast ignores stale sequence numbers and clears on matching seq.
+	_ = m.setStatus("First toast")
+	seq1 := m.statusSeq
+	_ = m.setStatus("Second toast")
+	seq2 := m.statusSeq
+	m.Update(clearStatusMsg{seq: seq1})
+	if m.statusLine != "Second toast" {
+		t.Fatalf("stale clearStatusMsg cleared newer toast: got %q", m.statusLine)
+	}
+	m.Update(clearStatusMsg{seq: seq2})
+	if m.statusLine != "" {
+		t.Fatalf("matching clearStatusMsg should reset statusLine, got %q", m.statusLine)
+	}
+
+	// 2. Vim yank extraction resolves mentions and alt-yank grabs links.
+	gotText := extractMessageCopyText(m.messages[0], m.userByID, m.channelByID)
+	if !strings.Contains(gotText, "@Alice") {
+		t.Fatalf("expected resolved @Alice in yanked message, got %q", gotText)
+	}
+	altText, altLabel := extractMessageAltCopyText(m.messages[0], m.userByID, m.channelByID)
+	if altText != "https://example.com/pr/9" || altLabel != "link" {
+		t.Fatalf("unexpected alt yank: text=%q label=%q", altText, altLabel)
+	}
+
+	// 3. Mouse drag selection extracts exact text and preserves highlight line widths.
+	_ = m.View()
+	targetY := -1
+	for y, line := range m.lastScreenLines {
+		if strings.Contains(ansi.Strip(line), "Hello @Alice") {
+			targetY = y
+			break
+		}
+	}
+	if targetY < 0 {
+		t.Fatalf("could not find rendered message line in screen buffer")
+	}
+	sel := textSelection{
+		active: true,
+		startX: m.timelineRect.x1 + 4,
+		startY: targetY,
+		endX:   m.timelineRect.x1 + 16,
+		endY:   targetY,
+		bounds: m.timelineRect,
+	}
+	extracted := extractSelectedText(m.lastScreenLines, sel)
+	if !strings.Contains(extracted, "Hello") {
+		t.Fatalf("expected drag selection to extract Hello, got %q", extracted)
+	}
+	highlighted := applySelectionHighlight(m.lastScreenLines, sel)
+	if ansi.StringWidth(highlighted[targetY]) != ansi.StringWidth(m.lastScreenLines[targetY]) {
+		t.Fatalf("selection highlight changed line width: %d vs %d", ansi.StringWidth(highlighted[targetY]), ansi.StringWidth(m.lastScreenLines[targetY]))
+	}
+
+	// 4. Settings screen opens via ',', toggles values, renders cleanly, and closes via Esc.
+	m.Update(tea.KeyPressMsg{Code: ',', Text: ","})
+	if m.modal != modalSettings {
+		t.Fatalf("expected modalSettings on ',', got %v", m.modal)
+	}
+	v := m.View()
+	if !strings.Contains(ansi.Strip(v.Content), "Copy on mouse drag") {
+		t.Fatalf("Settings modal missing expected entries")
+	}
+	if !m.cfg.CopyOnSelect {
+		t.Fatalf("expected CopyOnSelect default true")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.cfg.CopyOnSelect {
+		t.Fatalf("expected Enter to toggle CopyOnSelect off")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.modal != modalNone {
+		t.Fatalf("expected Esc to close Settings modal")
+	}
+}

@@ -16,6 +16,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/kvkenyon/slack-rex/internal/config"
 	"github.com/kvkenyon/slack-rex/internal/rex"
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/service"
@@ -52,6 +53,7 @@ const (
 	modalConfirmDelete
 	modalConfirmQuit
 	modalImagePreview
+	modalSettings
 )
 
 // sidebarRow is either a non-selectable section header or a selectable channel entry.
@@ -72,6 +74,8 @@ type navLocation struct {
 type (
 	bootstrapMsg struct {
 		status   rpc.StatusResult
+		cfg      config.Config
+		hasCfg   bool
 		channels []store.Channel
 		users    []store.User
 		emojis   []store.CustomEmoji
@@ -110,6 +114,12 @@ type (
 	selfUpdateResultMsg    struct {
 		res updater.Result
 		err error
+	}
+	clearStatusMsg struct {
+		seq uint64
+	}
+	clearErrMsg struct {
+		seq uint64
 	}
 	editorFinishedMsg struct {
 		text string
@@ -264,17 +274,25 @@ type Model struct {
 	emojiIdx       int
 	emojiForInsert bool // true: insert into composer; false: react to selected message
 
-	statusLine    string
-	errLine       string
-	typingNotice  string
-	latestVersion string
-	updateURL     string
-	previewName   string
-	previewPath   string
-	previewImg    image.Image
-	previewCols   int
-	previewRows   int
-	frameImages   []tea.Image
+	statusLine      string
+	statusSeq       uint64
+	errLine         string
+	errSeq          uint64
+	typingNotice    string
+	latestVersion   string
+	updateURL       string
+	cfg             config.Config
+	cfgLoaded       bool
+	svcInfo         service.Info
+	settingsIdx     int
+	sel             textSelection
+	lastScreenLines []string
+	previewName     string
+	previewPath     string
+	previewImg      image.Image
+	previewCols     int
+	previewRows     int
+	frameImages     []tea.Image
 
 	// Exact screen hit-boxes recorded during View() for click accuracy.
 	sidebarTabUnreads clickRect
@@ -339,6 +357,7 @@ func NewModel(opts Options) *Model {
 		popoutMode:      popout,
 		sidebarShown:    !popout,
 		unreadsOnly:     true, // Focus on unread DMs & channels by default; press `u` to toggle All
+		cfg:             config.DefaultConfig(),
 		focus:           initialFocus,
 		activeTeam:      opts.TeamID,
 		channelByID:     make(map[string]store.Channel),
@@ -453,9 +472,13 @@ func (m *Model) loadBootstrapCmd() tea.Cmd {
 		_ = m.client.Call(ctx, "inbox", rpc.InboxParams{TeamID: m.activeTeam}, &inbox)
 		var drafts []store.Draft
 		_ = m.client.Call(ctx, "draft_list", rpc.ChannelsParams{TeamID: m.activeTeam}, &drafts)
+		cfg := config.DefaultConfig()
+		hasCfg := m.client.Call(ctx, "config_get", nil, &cfg) == nil
 
 		return bootstrapMsg{
 			status:   st,
+			cfg:      cfg,
+			hasCfg:   hasCfg,
 			channels: chans,
 			users:    users,
 			emojis:   emojis,
@@ -463,6 +486,43 @@ func (m *Model) loadBootstrapCmd() tea.Cmd {
 			drafts:   drafts,
 		}
 	}
+}
+
+func (m *Model) setStatus(text string) tea.Cmd {
+	m.statusLine = text
+	m.statusSeq++
+	if text == "" {
+		return nil
+	}
+	seq := m.statusSeq
+	return tea.Tick(4*time.Second, func(time.Time) tea.Msg {
+		return clearStatusMsg{seq: seq}
+	})
+}
+
+func (m *Model) setError(text string) tea.Cmd {
+	m.errLine = text
+	m.errSeq++
+	if text == "" {
+		return nil
+	}
+	seq := m.errSeq
+	return tea.Tick(6*time.Second, func(time.Time) tea.Msg {
+		return clearErrMsg{seq: seq}
+	})
+}
+
+func (m *Model) yankTextCmd(text, label string) tea.Cmd {
+	if strings.TrimSpace(text) == "" {
+		return m.setStatus("Nothing to copy")
+	}
+	osc52, err := rex.CopyClipboard(text)
+	status := "📋 Copied " + label
+	if err != nil {
+		// OSC 52 still works in Rex/Ghostty even if pbcopy/xclip isn't present.
+		status = "📋 Copied " + label + " (via terminal clipboard)"
+	}
+	return tea.Batch(tea.Raw(osc52), m.setStatus(status))
 }
 
 func (m *Model) subscribeDaemonCmd() tea.Cmd {
@@ -708,6 +768,60 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseClickMsg:
 		return m.handleMouseClick(msg)
 
+	case tea.MouseMotionMsg:
+		if m.sel.dragging && m.modal == modalNone {
+			m.sel.endX = msg.X
+			m.sel.endY = msg.Y
+			if m.sel.movedEnough() {
+				m.sel.active = true
+			}
+		}
+		return m, nil
+
+	case tea.MouseReleaseMsg:
+		if m.sel.dragging {
+			sel := m.sel
+			m.sel = textSelection{}
+			if sel.active && m.cfg.CopyOnSelect {
+				text := extractSelectedText(m.lastScreenLines, sel)
+				if text != "" {
+					return m, m.yankTextCmd(text, fmt.Sprintf("%d chars", len([]rune(text))))
+				}
+			}
+		}
+		return m, nil
+
+	case clearStatusMsg:
+		if msg.seq == m.statusSeq {
+			m.statusLine = ""
+		}
+		return m, nil
+
+	case clearErrMsg:
+		if msg.seq == m.errSeq {
+			m.errLine = ""
+		}
+		return m, nil
+
+	case settingsLoadedMsg:
+		if msg.err == nil {
+			m.cfg = msg.cfg
+			m.cfgLoaded = true
+		}
+		m.svcInfo = msg.svc
+		return m, nil
+
+	case settingsSavedMsg:
+		if msg.err != nil {
+			return m, m.setError("Save settings: " + msg.err.Error())
+		}
+		m.cfg = msg.cfg
+		m.cfgLoaded = true
+		if msg.status != "" {
+			return m, m.setStatus(msg.status)
+		}
+		return m, nil
+
 	case tea.PasteMsg:
 		if files := DetectDroppedFiles(msg.Content); len(files) > 0 {
 			m.errLine = ""
@@ -738,6 +852,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.workspaces = msg.status.Workspaces
 		m.latestVersion = msg.status.LatestVersion
 		m.updateURL = msg.status.UpdateURL
+		if msg.hasCfg {
+			m.cfg = msg.cfg
+			if !m.cfgLoaded {
+				m.unreadsOnly = msg.cfg.UnreadsOnly
+				m.cfgLoaded = true
+			}
+		}
 		m.channels = msg.channels
 		m.channelByID = make(map[string]store.Channel, len(msg.channels))
 		for _, c := range msg.channels {
@@ -882,12 +1003,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case actionResultMsg:
 		if msg.err != nil {
-			m.errLine = msg.err.Error()
-			return m, nil
+			return m, m.setError(msg.err.Error())
 		}
 		m.errLine = ""
-		m.statusLine = msg.status
 		var cmds []tea.Cmd
+		if msg.status != "" {
+			cmds = append(cmds, m.setStatus(msg.status))
+		}
 		if msg.reInbox {
 			cmds = append(cmds, m.loadBootstrapCmd())
 		}
@@ -943,14 +1065,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case clipboardImageMsg:
 		if msg.err != nil {
-			m.errLine = msg.err.Error()
-			return m, nil
+			return m, m.setError(msg.err.Error())
 		}
 		m.errLine = ""
 		m.pendingFiles = append(m.pendingFiles, msg.path)
 		m.setFocus(focusComposer)
-		m.statusLine = fmt.Sprintf("📎 Screenshot attached from clipboard (%s) — press Enter to upload", filepath.Base(msg.path))
-		return m, nil
+		return m, m.setStatus(fmt.Sprintf("📎 Screenshot attached from clipboard (%s) — press Enter to upload", filepath.Base(msg.path)))
 
 	case customEmojiReadyMsg:
 		delete(m.emojiImgLoading, msg.name)
@@ -992,17 +1112,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case selfUpdateResultMsg:
 		if msg.err != nil {
-			m.errLine = "Update failed: " + msg.err.Error()
-			return m, nil
+			return m, m.setError("Update failed: " + msg.err.Error())
 		}
 		m.errLine = ""
 		if !msg.res.Updated {
-			m.statusLine = fmt.Sprintf("Already up to date (%s)", msg.res.CurrentVersion)
-			return m, nil
+			return m, m.setStatus(fmt.Sprintf("Already up to date (%s)", msg.res.CurrentVersion))
 		}
 		m.latestVersion = ""
-		m.statusLine = fmt.Sprintf("Updated to %s & restarted daemon — reopen TUI to load new UI", msg.res.LatestVersion)
-		return m, nil
+		return m, m.setStatus(fmt.Sprintf("Updated to %s & restarted daemon — reopen TUI to load new UI", msg.res.LatestVersion))
 
 	case daemonEventMsg:
 		var cmds []tea.Cmd
@@ -1200,6 +1317,9 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			m.resizeComposer()
 			return m, nil
 		}
+		if m.cfg.CopyOnSelect {
+			m.sel = textSelection{dragging: true, startX: mouse.X, startY: mouse.Y, endX: mouse.X, endY: mouse.Y, bounds: m.threadRect}
+		}
 		if idx, ok := m.threadHitY[mouse.Y]; ok && idx >= 0 && idx < len(m.threadMsgs) {
 			m.threadIdx = idx
 		}
@@ -1209,6 +1329,9 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 
 	// 5. Timeline clicks (select message, click thread hint, or double-click to open thread)
 	if m.timelineRect.contains(mouse.X, mouse.Y) {
+		if m.cfg.CopyOnSelect {
+			m.sel = textSelection{dragging: true, startX: mouse.X, startY: mouse.Y, endX: mouse.X, endY: mouse.Y, bounds: m.timelineRect}
+		}
 		if idx, ok := m.timelineThreadY[mouse.Y]; ok && idx >= 0 && idx < len(m.messages) && m.activeChan != nil {
 			m.msgIdx = idx
 			return m.openThreadForMessage(m.messages[idx])
@@ -1258,6 +1381,14 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 	case modalHelp, modalImagePreview:
 		m.modal = modalNone
 		return m, nil
+
+	case modalSettings:
+		for _, r := range m.modalItemHits {
+			if r.contains(x, y) {
+				m.settingsIdx = r.idx
+				return m.activateSettingsItem(r.idx)
+			}
+		}
 
 	case modalConfirmQuit:
 		for _, r := range m.modalItemHits {
@@ -1480,23 +1611,25 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.modal = modalHelp
 		return m, nil
+	case ",", "S":
+		m.modal = modalSettings
+		m.settingsIdx = 0
+		return m, m.loadSettingsCmd()
 	case "i", "a":
 		m.setFocus(focusComposer)
 		return m, nil
 	case "U":
 		m.errLine = ""
-		m.statusLine = "Checking GitHub Releases for update…"
-		return m, m.selfUpdateCmd()
+		return m, tea.Batch(m.setStatus("Checking GitHub Releases for update…"), m.selfUpdateCmd())
 	case "u":
 		if !m.popoutMode {
 			m.unreadsOnly = !m.unreadsOnly
 			m.sidebarIdx = 0
 			m.rebuildSidebarRows()
 			if m.unreadsOnly {
-				m.statusLine = "Showing unread channels & DMs only (press u for All)"
-			} else {
-				m.statusLine = "Showing all channels & DMs (press u for Unreads only)"
+				return m, m.setStatus("Showing unread channels & DMs only (press u for All)")
 			}
+			return m, m.setStatus("Showing all channels & DMs (press u for Unreads only)")
 		}
 		return m, nil
 	case "[":
@@ -1568,11 +1701,11 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.activeChan.MentionCount = 0
 			}
 			m.rebuildSidebarRows()
-			m.statusLine = "Marked " + ch.DisplayName + " read"
-			return m, func() tea.Msg {
+			statusCmd := m.setStatus("Marked " + ch.DisplayName + " read")
+			return m, tea.Batch(statusCmd, func() tea.Msg {
 				err := m.client.Call(m.ctx, "mark_read", rpc.MarkReadParams{TeamID: ch.TeamID, Channel: ch.ID, Immediate: true}, nil)
 				return actionResultMsg{status: "Marked " + ch.DisplayName + " read", err: err, reInbox: true}
-			}
+			})
 		}
 	case "M":
 		var target *store.Channel
@@ -1601,11 +1734,11 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.activeChan.IsMuted = nextMuted
 			}
 			m.rebuildSidebarRows()
-			m.statusLine = verb + " " + ch.DisplayName
-			return m, func() tea.Msg {
+			statusCmd := m.setStatus(verb + " " + ch.DisplayName)
+			return m, tea.Batch(statusCmd, func() tea.Msg {
 				err := m.client.Call(m.ctx, "mute", rpc.MuteParams{TeamID: ch.TeamID, Channel: ch.ID, Muted: nextMuted}, nil)
 				return actionResultMsg{status: verb + " " + ch.DisplayName, err: err, reInbox: true}
-			}
+			})
 		}
 	case "A":
 		m.openModal(modalUpload, "Path to file to upload…")
@@ -1756,6 +1889,16 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 	case "o":
 		if sel := m.selectedMessage(); sel != nil {
 			return m, m.openSelectedMediaCmd(*sel)
+		}
+	case "y":
+		if sel := m.selectedMessage(); sel != nil {
+			text := extractMessageCopyText(*sel, m.userByID, m.channelByID)
+			return m, m.yankTextCmd(text, "message")
+		}
+	case "Y":
+		if sel := m.selectedMessage(); sel != nil {
+			text, label := extractMessageAltCopyText(*sel, m.userByID, m.channelByID)
+			return m, m.yankTextCmd(text, label)
 		}
 	case "v":
 		if sel := m.selectedMessage(); sel != nil {
@@ -2033,6 +2176,27 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case modalHelp:
 		if key == "?" || key == "q" || key == "enter" {
 			m.modal = modalNone
+		}
+		return m, nil
+
+	case modalSettings:
+		items := m.settingsItems()
+		switch key {
+		case ",", "q", "S":
+			m.modal = modalNone
+			return m, nil
+		case "j", "down", "ctrl+n":
+			if m.settingsIdx < len(items)-1 {
+				m.settingsIdx++
+			}
+			return m, nil
+		case "k", "up", "ctrl+p":
+			if m.settingsIdx > 0 {
+				m.settingsIdx--
+			}
+			return m, nil
+		case "enter", " ", "space", "l", "right", "h", "left":
+			return m.activateSettingsItem(m.settingsIdx)
 		}
 		return m, nil
 
@@ -2340,9 +2504,14 @@ func (m *Model) View() tea.View {
 	mainArea = clampLines(mainArea, bodyHeight)
 
 	footer := m.styles.statusBar.Width(m.width).MaxWidth(m.width).MaxHeight(1).Render(m.footerText())
-	frame := lipgloss.JoinVertical(lipgloss.Left, mainArea, footer)
+	frame := clampLines(lipgloss.JoinVertical(lipgloss.Left, mainArea, footer), m.height)
+	frameLines := strings.Split(frame, "\n")
+	m.lastScreenLines = frameLines
+	if m.sel.active {
+		frame = strings.Join(applySelectionHighlight(frameLines, m.sel), "\n")
+	}
 
-	v.SetContent(clampLines(frame, m.height))
+	v.SetContent(frame)
 	if len(m.frameImages) > 0 {
 		v.Images = append([]tea.Image(nil), m.frameImages...)
 	}
@@ -2379,12 +2548,15 @@ func (m *Model) footerText() string {
 	if m.latestVersion != "" {
 		prefix = m.styles.badgeUnread.Render("⬆ "+m.latestVersion+" available") + " (" + k("U") + " update) · "
 	}
-	backHint := ""
+	navHint := ""
 	if len(m.navBack) > 0 {
-		backHint = k("b") + " back · "
+		navHint += k("b") + " back · "
 	}
-	return fmt.Sprintf("%s%s%s %s · %s jump · %s reply · %s thread · %s read · %s mute · %s react · %s help",
-		prefix, backHint, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("t"), k("m"), k("M"), k("+"), k("?"))
+	if len(m.navForward) > 0 {
+		navHint += k("B") + " fwd · "
+	}
+	return fmt.Sprintf("%s%s%s %s · %s jump · %s reply · %s copy · %s read · %s mute · %s settings · %s help",
+		prefix, navHint, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("y"), k("m"), k("M"), k(","), k("?"))
 }
 
 func (m *Model) currentNavLocation() (navLocation, bool) {
@@ -2443,8 +2615,7 @@ func (m *Model) navigateToLocation(loc navLocation) tea.Cmd {
 
 func (m *Model) navigateBack() tea.Cmd {
 	if len(m.navBack) == 0 {
-		m.statusLine = "No previous screen in history"
-		return nil
+		return m.setStatus("No previous screen in history")
 	}
 	prev := m.navBack[len(m.navBack)-1]
 	m.navBack = m.navBack[:len(m.navBack)-1]
@@ -2455,14 +2626,12 @@ func (m *Model) navigateBack() tea.Cmd {
 	if label == "" {
 		label = prev.channelID
 	}
-	m.statusLine = "← Back to " + label
-	return m.navigateToLocation(prev)
+	return tea.Batch(m.setStatus("← Back to "+label), m.navigateToLocation(prev))
 }
 
 func (m *Model) navigateForward() tea.Cmd {
 	if len(m.navForward) == 0 {
-		m.statusLine = "No forward screen in history"
-		return nil
+		return m.setStatus("No forward screen in history")
 	}
 	next := m.navForward[len(m.navForward)-1]
 	m.navForward = m.navForward[:len(m.navForward)-1]
@@ -2473,8 +2642,7 @@ func (m *Model) navigateForward() tea.Cmd {
 	if label == "" {
 		label = next.channelID
 	}
-	m.statusLine = "→ Forward to " + label
-	return m.navigateToLocation(next)
+	return tea.Batch(m.setStatus("→ Forward to "+label), m.navigateToLocation(next))
 }
 
 func (m *Model) renderSidebar(w, h int) string {
@@ -3468,6 +3636,7 @@ func (m *Model) renderModal() string {
 			"  +              Visual emoji picker (react to selected message)",
 			"  Alt+E / Ctrl+O Visual emoji picker while composing (inserts emoji)",
 			"  e / d          Edit or delete selected message",
+			"  y / Y          Yank (copy) message text (`y`) or link/quote (`Y`); or drag mouse to copy",
 			"  o              Open link, Huddle, or attachment via `rex open`",
 			"  v              Fullscreen Kitty image preview (images also render inline!)",
 			"  Ctrl+V / V     Paste screenshot directly from macOS clipboard",
@@ -3476,12 +3645,16 @@ func (m *Model) renderModal() string {
 			"  M              Mute / unmute channel (syncs to Slack & hides from Unreads)",
 			"  p / f          Pop out to Rex Tab (`p`) or Floating Pane (`f`)",
 			"  b / B          Navigate Back (`b` / Alt+←) or Forward (`B` / Alt+→)",
+			"  , / S          Open Settings screen (notifications, auto-update, cloud sync, copy-on-select)",
 			"  [              Toggle sidebar    |   w   Cycle workspace",
 			"  r              Refresh history   |   U   Update to latest release",
 			"  q              Quit",
 			"",
 			m.styles.subtle.Render("Press Esc or click to close"),
 		}, "\n")
+
+	case modalSettings:
+		content, relHits = m.renderSettingsModal()
 
 	case modalConfirmDelete:
 		content = "Delete selected Slack message?\n\nPress y / Enter to confirm, Esc to cancel."
