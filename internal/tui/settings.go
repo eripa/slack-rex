@@ -151,11 +151,28 @@ func (m *Model) settingsItems() []settingsItem {
 		embedLabel = "Off"
 	}
 
+	agentLabel := "Auto (claude/agy/codex)"
+	switch strings.ToLower(strings.TrimSpace(m.cfg.AgentCommand)) {
+	case "claude":
+		agentLabel = "Claude Code (claude)"
+	case "codex":
+		agentLabel = "Codex CLI (codex)"
+	case "agy":
+		agentLabel = "Antigravity (agy)"
+	case "opencode":
+		agentLabel = "OpenCode (opencode)"
+	default:
+		if custom := strings.TrimSpace(m.cfg.AgentCommand); custom != "" && !strings.EqualFold(custom, "auto") {
+			agentLabel = custom
+		}
+	}
+
 	items := []settingsItem{
 		{id: "copy_on_select", label: "Copy on mouse drag", value: onOff(m.cfg.CopyOnSelect), hint: "Drag text to copy via OSC 52 + clipboard"},
 		{id: "unreads_only", label: "Default sidebar view", value: sidebarMode, hint: "Applies now and on next launch"},
 		{id: "muted_channels", label: "Muted channels", value: mutedLabel, hint: "View and unmute hidden channels"},
 		{id: "embed_provider", label: "Semantic search", value: embedLabel, hint: "Embeddings backend for Hybrid & Semantic search"},
+		{id: "agent_command", label: "Agent Handoff CLI (A)", value: agentLabel, hint: "Interactive agent split opened on press A (stages drafts back)"},
 		{id: "desktop_notify", label: "Desktop notifications", value: onOff(m.cfg.DesktopNotifications), hint: "Native macOS/Linux alerts for DMs, @mentions & threads"},
 		{id: "notify_dms", label: "Notify on DMs", value: onOff(m.cfg.NotifyDMs), hint: "Desktop & Rex alerts for direct messages"},
 		{id: "notify_mentions", label: "Notify on @mentions", value: onOff(m.cfg.NotifyMentions), hint: "Rex OSC 7501 pills for mentions"},
@@ -214,6 +231,22 @@ func (m *Model) activateSettingsItem(idx int) (tea.Model, tea.Cmd) {
 		cfg.EmbedProvider = next
 		m.cfg = cfg
 		return m, m.saveSettingsCmd(cfg, "Semantic search provider: "+next)
+	case "agent_command":
+		order := []string{"auto", "claude", "codex", "agy", "opencode"}
+		cur := strings.ToLower(strings.TrimSpace(cfg.AgentCommand))
+		if cur == "" {
+			cur = "auto"
+		}
+		next := order[0]
+		for i, v := range order {
+			if v == cur {
+				next = order[(i+1)%len(order)]
+				break
+			}
+		}
+		cfg.AgentCommand = next
+		m.cfg = cfg
+		return m, m.saveSettingsCmd(cfg, "Agent Handoff CLI: "+next)
 	case "desktop_notify":
 		cfg.DesktopNotifications = !cfg.DesktopNotifications
 		m.cfg = cfg

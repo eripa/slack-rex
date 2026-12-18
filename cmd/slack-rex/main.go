@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/kvkenyon/slack-rex/internal/auth"
 	"github.com/kvkenyon/slack-rex/internal/config"
 	"github.com/kvkenyon/slack-rex/internal/daemon"
+	"github.com/kvkenyon/slack-rex/internal/mcp"
 	"github.com/kvkenyon/slack-rex/internal/rex"
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/service"
@@ -90,6 +92,10 @@ func main() {
 		runCloud(paths, args)
 	case "update":
 		runUpdate(paths, args)
+	case "mcp":
+		runMCP(paths, args)
+	case "jump":
+		runJump(paths, args)
 	case "version", "-v", "--version":
 		fmt.Println(version.Summary())
 	case "help", "-h", "--help":
@@ -133,8 +139,12 @@ Messaging & Triage (supports --json):
   drafts        List staged drafts
   digest        Export unread conversations & recent messages for agent summarization
 
+AI & MCP Integration:
+  mcp           Run a stdio Model Context Protocol (MCP) server for AI agents (safe draft-by-default)
+
 Rex Integration:
   watch         Headless OSC 7501 status bridge for a Rex pane
+  jump          Focus the running slack-rex TUI and jump to a channel, thread, or message
   rex-install   Install lua/slack.lua into ~/.config/rex/ and print init.lua snippet`)
 }
 
@@ -343,10 +353,26 @@ func runTUI(paths config.Paths, args []string) {
 
 func ensureDaemonRunning(paths config.Paths) {
 	cl := rpc.NewClient(paths.SocketPath)
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	ok := cl.Ping(ctx)
-	cancel()
-	if ok {
+	ping := func(timeout time.Duration) bool {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		return cl.Ping(ctx)
+	}
+	if ping(1500 * time.Millisecond) {
+		return
+	}
+	// If an OS service (launchd/systemd) is installed, prefer letting it manage the daemon
+	// rather than spawning a second unmanaged process.
+	if info, err := service.Status(); err == nil && info.Installed {
+		if !info.Running {
+			_ = service.Restart()
+		}
+		for i := 0; i < 20; i++ {
+			time.Sleep(150 * time.Millisecond)
+			if ping(500 * time.Millisecond) {
+				return
+			}
+		}
 		return
 	}
 	bin, err := os.Executable()
@@ -370,10 +396,7 @@ func ensureDaemonRunning(paths config.Paths) {
 	// Wait briefly for the Unix socket to come up.
 	for i := 0; i < 20; i++ {
 		time.Sleep(100 * time.Millisecond)
-		c, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-		ready := cl.Ping(c)
-		cancel()
-		if ready {
+		if ping(300 * time.Millisecond) {
 			return
 		}
 	}
@@ -1229,4 +1252,190 @@ func runCloud(paths config.Paths, args []string) {
 		fmt.Fprintf(os.Stderr, "unknown cloud command %q (expected setup, push, pull, status)\n", sub)
 		os.Exit(2)
 	}
+}
+
+func runMCP(paths config.Paths, args []string) {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	allowSend := fs.Bool("allow-send", false, "Expose slack_send tool (disabled by default so agents stage drafts)")
+	_ = fs.Parse(args)
+
+	// Ensure the local daemon is running (silently, never writing to stdout which carries MCP JSON-RPC).
+	if err := ensureDaemonQuiet(paths); err != nil {
+		fmt.Fprintf(os.Stderr, "slack-rex mcp: warning starting daemon: %v\n", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cl := rpc.NewClient(paths.SocketPath)
+	srv := mcp.NewServer(cl, mcp.Options{AllowSend: *allowSend})
+	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(os.Stderr, "slack-rex mcp: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func ensureDaemonQuiet(paths config.Paths) error {
+	ensureDaemonRunning(paths)
+	return nil
+}
+
+func runJump(paths config.Paths, args []string) {
+	fs := flag.NewFlagSet("jump", flag.ExitOnError)
+	team := fs.String("team", "", "Workspace team ID")
+	channel := fs.String("channel", "", "Channel or DM ID/name to open")
+	threadTS := fs.String("thread", "", "Optional thread root timestamp")
+	msgTS := fs.String("ts", "", "Optional specific message timestamp to highlight")
+	noFocus := fs.Bool("no-focus", false, "Do not activate/focus Rex or terminal app")
+	_ = fs.Parse(args)
+
+	ch := strings.TrimSpace(*channel)
+	if ch == "" && fs.NArg() > 0 {
+		ch = strings.TrimSpace(fs.Arg(0))
+	}
+	if ch == "" {
+		fatal(fmt.Errorf("usage: slack-rex jump --channel <id|name> [--team <id>] [--thread <ts>] [--ts <ts>]"))
+	}
+
+	cl := rpc.NewClient(paths.SocketPath)
+	params := rpc.NavigateParams{
+		TeamID:    strings.TrimSpace(*team),
+		ChannelID: ch,
+		ThreadTS:  strings.TrimSpace(*threadTS),
+		MessageTS: strings.TrimSpace(*msgTS),
+	}
+
+	callNav := func() (rpc.NavigateResult, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var res rpc.NavigateResult
+		err := cl.Call(ctx, "navigate", params, &res)
+		return res, err
+	}
+
+	res, err := callNav()
+	if !*noFocus {
+		focusSlackHostApp()
+	}
+	if err != nil || res.Delivered == 0 {
+		// If focusing Rex just created the Slack session, wait briefly for the TUI to subscribe and deliver the jump.
+		for i := 0; i < 16; i++ {
+			time.Sleep(250 * time.Millisecond)
+			if r2, e2 := callNav(); e2 == nil && r2.Delivered > 0 {
+				return
+			}
+		}
+		if err != nil {
+			fatal(err)
+		}
+	}
+}
+
+func focusSlackHostApp() {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	// If Rex is installed/running, switch its macOS app client directly to the Slack session.
+	if rexBin := findRexBinary(); rexBin != "" {
+		if sessionID := findSlackRexSessionID(rexBin); sessionID != "" {
+			if clientID := findRexAppClientID(rexBin); clientID != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = exec.CommandContext(ctx, rexBin, "-C", clientID, "do", "session.select", "session_id="+sessionID).Run()
+				cancel()
+			}
+		}
+	}
+	if _, err := os.Stat("/Applications/Rex.app"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = exec.CommandContext(ctx, "open", "-a", "Rex").Run()
+		cancel()
+		return
+	}
+	// Standalone fallback: activate a common macOS terminal if running.
+	for _, app := range []string{"Ghostty", "WezTerm", "kitty", "iTerm", "Terminal"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		err := exec.CommandContext(ctx, "pgrep", "-x", app).Run()
+		cancel()
+		if err == nil {
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = exec.CommandContext(ctx2, "open", "-a", app).Run()
+			cancel2()
+			return
+		}
+	}
+}
+
+func findSlackRexSessionID(rexBin string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, rexBin, "session", "list", "--json").Output()
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		Sessions []struct {
+			SessionID string `json:"session_id"`
+			Label     string `json:"label"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal(out, &payload); err != nil {
+		return ""
+	}
+	for _, s := range payload.Sessions {
+		if strings.EqualFold(strings.TrimSpace(s.Label), "slack") {
+			return s.SessionID
+		}
+	}
+	return ""
+}
+
+func findRexAppClientID(rexBin string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, rexBin, "client", "list", "--json").Output()
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		Clients []struct {
+			ClientID string `json:"client_id"`
+			Info     struct {
+				Kind     string `json:"kind"`
+				Platform string `json:"platform"`
+			} `json:"info"`
+		} `json:"clients"`
+	}
+	if err := json.Unmarshal(out, &payload); err != nil {
+		return ""
+	}
+	var fallback string
+	for _, c := range payload.Clients {
+		if c.Info.Kind == "app" {
+			if c.Info.Platform == "macos" {
+				return c.ClientID
+			}
+			if fallback == "" {
+				fallback = c.ClientID
+			}
+		}
+	}
+	return fallback
+}
+
+func findRexBinary() string {
+	if p, err := exec.LookPath("rex"); err == nil && p != "" {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, "Library", "Application Support", "com.superlogical.rex", "RexServer", "Versions", "Current", "Rex Server.app", "Contents", "MacOS", "rex"),
+		"/opt/homebrew/bin/rex",
+		"/usr/local/bin/rex",
+	}
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
+		}
+	}
+	return ""
 }

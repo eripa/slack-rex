@@ -130,10 +130,11 @@ Open TUI sessions automatically reconnect when the daemon restarts (press `U` in
 | `+` / `Alt+E` | Visual emoji picker (standard Unicode + custom workspace emojis!) |
 | `v` / `o` | Fullscreen image zoom (`v`) · Open link, Huddle, or file (`o`) |
 | `Ctrl+V` / `V` | Paste screenshot directly from clipboard (macOS & Linux Wayland/X11) |
-| Drag & Drop / `A` | Drop any screenshot or file onto the pane to attach & upload |
+| Drag & Drop / `Ctrl+U` | Drop any screenshot or file onto the pane to attach & upload |
 | `m` / `M` | Mark channel read (`m`) · Mute / unmute channel synced to Slack (`M`) |
 | `e` / `d` | Edit or delete selected message |
-| `/` | Search local SQLite FTS5 cache (`Ctrl+R` toggles Slack remote search) |
+| `/` | Telescope **Search** (Hybrid FTS5 + Semantic vectors + Slack Remote; `in:#chan`, `from:@user`, `is:thread`, `has:file`) |
+| `A` / `Ctrl+A` | **Agent Handoff** — open interactive Claude / Codex / Agy / OpenCode in a split pane with full thread context + live draft-back |
 | `p` / `f` | Pop out active channel/thread to a **Tab** (`p`) or **Floating Pane** (`f`) in Rex, tmux, Zellij, Kitty, or WezTerm |
 | `,` / `S` | Open interactive **Settings** screen (notifications, copy-on-select, auto-update, cloud sync, daemon) |
 | `[` / `w` / `r` / `U` | Toggle sidebar (`[`) · Cycle workspace (`w`) · Refresh (`r`) · Live update (`U`) |
@@ -151,22 +152,47 @@ Open TUI sessions automatically reconnect when the daemon restarts (press `U` in
 
 ---
 
-## CLI & AI Agent Hooks
+## AI Integration (MCP Server, Agent Skill & In-TUI Copilot)
 
-`slack-rex` runs a single lightweight background daemon (`slack-rex daemon`) with a pure-Go SQLite FTS5 cache and Unix-socket JSON-RPC server. Both the TUI and CLI talk to the daemon in `<10ms`:
+### 1. Built-in MCP Server (`slack-rex mcp`)
+
+Connect **Claude Code, Antigravity, Codex, Cursor, or Claude Desktop** directly to your local `slack-rex` daemon — zero Slack OAuth app needed, `<10ms` local hybrid/semantic search, and **safe draft-by-default** (`slack_send` is disabled unless you explicitly pass `--allow-send`):
+
+```json
+{
+  "mcpServers": {
+    "slack-rex": {
+      "command": "slack-rex",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposed MCP tools: `slack_status`, `slack_inbox`, `slack_digest`, `slack_channels`, `slack_read`, `slack_search` (`hybrid`/`local`/`semantic`/`remote`), `slack_stage_draft`, `slack_list_drafts`, `slack_mark_read`, `slack_react` (plus opt-in `slack_send` with `--allow-send`), and resources `slack://inbox` and `slack://drafts`.
+
+### 2. Agent Skill (`SKILL.md`)
+
+Drop [skills/slack-rex/SKILL.md](skills/slack-rex/SKILL.md) into `~/.agents/skills/slack-rex/` (or run `slack-rex` CLI directly with `--json`):
 
 ```sh
 slack-rex status                         # Daemon health, workspaces, unread & mention counts
-slack-rex inbox --json                   # Ranked unread mentions, DMs, drafts, and channels
+slack-rex inbox --json                   # Ranked unread mentions, DMs, threads, drafts, and channels
 slack-rex digest --json                  # Structured unread summary with recent message context
-slack-rex search "deployment"            # Instant local SQLite FTS5 search (--remote for Slack API)
-slack-rex send "#engineering" "Shipped!" # Send a message (supports --thread <ts>)
-slack-rex mute "#noisy-alerts"           # Mute / --unmute a channel (syncs to Slack prefs)
-slack-rex draft set "#general" --source agent "Draft reply for review"
+slack-rex search --mode hybrid "deploy"  # Hybrid FTS5 + Semantic vector search (or local/semantic/remote)
+slack-rex draft set "#general" --source agent "Draft reply for human review"
 slack-rex watch                          # Headless OSC 7501 watcher (zero UI, pure Rex badges)
 ```
 
-See [docs/agent-skill.md](docs/agent-skill.md) for a ready-to-drop agent skill so Claude Code, Codex, or Antigravity can summarize your Slack and stage reviewable drafts.
+### 3. Native Agent Handoff (`A` / `Ctrl+A` — Split Pane + Live Draft-Back)
+
+Instead of a blind, slow chatbot wrapper inside Slack, press **`A`** (or **`Ctrl+A`**) on any message or thread to hand it off directly to a **real interactive coding agent** (`claude`, `codex`, `agy`, or `opencode`) in a side-by-side split pane (**Rex**, **tmux**, **Zellij**, **Kitty**, **WezTerm**, or inline subshell on bare terminals):
+
+- **Grounded context brief:** Automatically hydrates the full thread, marks the selected message, extracts referenced URLs (GitHub PRs, Linear issues, Sentry links), includes a small sample of your own Slack voice, and gives the agent exact `slack-rex draft` / `slack-rex search` commands.
+- **Full codebase & tool access:** Because it launches your real agent in your workspace directory (e.g. `~/dev`), it can inspect repos, check git/PRs/logs, search other Slack channels, and stream live while you steer it.
+- **Live draft-back:** When the agent stages a reply with `slack-rex draft`, it **pops directly into your Slack composer** (`🤖 Agent draft`) for 1-click review and Enter — never sent without your approval.
+
+Pick your preferred CLI (`auto` / `claude` / `codex` / `agy` / `opencode`) anytime in **Settings (`,`) → Agent Handoff CLI (A)** (or set `agent_command` / `agent_work_dir` in `config.json`).
 
 ---
 

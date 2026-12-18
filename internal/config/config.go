@@ -24,6 +24,8 @@ type Config struct {
 	CloudSyncIntervalM   int      `json:"cloud_sync_interval_m,omitempty"`
 	EmbedProvider        string   `json:"embed_provider,omitempty"` // "auto" | "ollama" | "openai" | "gemini" | "off"
 	EmbedModel           string   `json:"embed_model,omitempty"`
+	AgentCommand         string   `json:"agent_command,omitempty"`  // "auto" | "claude" | "codex" | "agy" | "opencode" | custom binary
+	AgentWorkDir         string   `json:"agent_work_dir,omitempty"` // working dir for Agent Handoff splits (default ~/dev or $HOME)
 }
 
 // DetectICloudDir returns the default iCloud Drive sync folder for slack-rex on macOS, if iCloud Drive is present.
@@ -72,6 +74,7 @@ func DefaultConfig() Config {
 		UnreadsOnly:          true,
 		CloudSyncIntervalM:   15,
 		EmbedProvider:        "auto",
+		AgentCommand:         "auto",
 	}
 }
 

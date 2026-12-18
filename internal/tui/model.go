@@ -147,10 +147,13 @@ type (
 		err              error
 	}
 	actionResultMsg struct {
-		status  string
-		err     error
-		reload  bool
-		reInbox bool
+		status        string
+		err           error
+		reload        bool
+		reInbox       bool
+		restoreText   string
+		restoreEditTS string
+		restoreFiles  []string
 	}
 	daemonEventMsg struct {
 		ev rpc.Event
@@ -1084,6 +1087,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, th := range msg.unreadThreads {
 			m.unreadThreadByKey[th.TeamID+"/"+th.ChannelID+"/"+th.ThreadTS] = th
 		}
+		activeDraftKey := ""
+		prevActiveDraft := ""
+		if m.activeChan != nil {
+			tts := ""
+			if m.threadOpen {
+				tts = m.threadTS
+			}
+			activeDraftKey = m.activeChan.TeamID + "/" + m.activeChan.ID + "/" + tts
+			if prev, ok := m.draftsByKey[activeDraftKey]; ok {
+				prevActiveDraft = prev.Text
+			}
+		}
 		m.draftsByKey = make(map[string]store.Draft, len(msg.drafts))
 		for _, d := range msg.drafts {
 			m.draftsByKey[d.TeamID+"/"+d.ChannelID+"/"+d.ThreadTS] = d
@@ -1120,12 +1135,24 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Batch(cmds...)
 			}
 		}
-		if m.activeChan != nil && len(m.messages) > 0 {
-			if avCmd := m.queueAvatarsCmd(m.activeChan.TeamID, m.messages); avCmd != nil {
-				cmds = append(cmds, avCmd)
+		if m.activeChan != nil {
+			if activeDraftKey != "" {
+				if d, ok := m.draftsByKey[activeDraftKey]; ok && d.Text != "" && d.Text != prevActiveDraft && strings.TrimSpace(m.composer.Value()) == "" && m.editingTS == "" {
+					m.composer.SetValue(d.Text)
+					cmds = append(cmds, m.setStatus("✎ Agent staged draft — press i to review & Enter to send"))
+				}
+			}
+			if fresh, ok := m.channelByID[m.activeChan.ID]; ok {
+				if fresh.LatestTS != "" && (len(m.messages) == 0 || m.messages[len(m.messages)-1].TS < fresh.LatestTS) {
+					cmds = append(cmds, m.loadMessagesCmd(fresh.TeamID, fresh.ID, false))
+				}
+			}
+			if len(m.messages) > 0 {
+				if avCmd := m.queueAvatarsCmd(m.activeChan.TeamID, m.messages); avCmd != nil {
+					cmds = append(cmds, avCmd)
+				}
 			}
 		}
-		m.statusLine = ""
 		return m, tea.Batch(cmds...)
 
 	case messagesLoadedMsg:
@@ -1297,9 +1324,36 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case agentHandoffReadyMsg:
+		return m, m.handleAgentHandoffReady(msg)
+
+	case agentHandoffExitMsg:
+		if msg.err != nil {
+			return m, tea.Batch(m.loadBootstrapCmd(), m.setError("Agent exited: "+msg.err.Error()))
+		}
+		return m, m.loadBootstrapCmd()
+
 	case actionResultMsg:
 		if msg.err != nil {
-			return m, m.setError(msg.err.Error())
+			restored := false
+			if (msg.restoreText != "" || len(msg.restoreFiles) > 0) && strings.TrimSpace(m.composer.Value()) == "" {
+				if msg.restoreText != "" {
+					m.composer.SetValue(msg.restoreText)
+				}
+				if msg.restoreEditTS != "" {
+					m.editingTS = msg.restoreEditTS
+				}
+				if len(msg.restoreFiles) > 0 {
+					m.pendingFiles = append(m.pendingFiles, msg.restoreFiles...)
+				}
+				m.setFocus(focusComposer)
+				restored = true
+			}
+			errText := msg.err.Error()
+			if restored {
+				errText = "Send failed (message restored): " + errText
+			}
+			return m, m.setError(errText)
 		}
 		m.errLine = ""
 		var cmds []tea.Cmd
@@ -1431,8 +1485,39 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch ev.Type {
 		case "presence_changed":
 			cmds = append(cmds, m.loadPresenceCmd())
-		case "inbox_changed", "auth_error", "connected", "draft_changed", "update_available", "users_changed":
+		case "connected":
 			cmds = append(cmds, m.loadBootstrapCmd())
+			if m.activeChan != nil {
+				cmds = append(cmds, m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, true))
+				if m.threadOpen && m.threadTS != "" {
+					cmds = append(cmds, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, m.threadTS, true))
+				}
+			}
+		case "inbox_changed", "auth_error", "draft_changed", "update_available", "users_changed":
+			cmds = append(cmds, m.loadBootstrapCmd())
+		case "navigate":
+			if !m.popoutMode && ev.ChannelID != "" {
+				hit := store.Message{
+					TeamID:    ev.TeamID,
+					ChannelID: ev.ChannelID,
+					TS:        ev.TS,
+					ThreadTS:  ev.ThreadTS,
+				}
+				if hit.TS == "" {
+					hit.TS = hit.ThreadTS
+				}
+				if hit.TS != "" {
+					cmds = append(cmds, m.jumpToSearchHit(hit))
+				} else {
+					m.pushNavHistory()
+					m.modal = modalNone
+					m.modalInput.Blur()
+					m.threadOpen = false
+					m.threadTS = ""
+					m.setFocus(focusTimeline)
+					cmds = append(cmds, m.loadMessagesCmd(ev.TeamID, ev.ChannelID, true))
+				}
+			}
 		case "message", "message_changed", "message_deleted", "reaction":
 			if ev.Type == "message" && ev.ChannelID == m.typingChanID && (m.typingUserID == "" || ev.UserID == m.typingUserID) {
 				m.typingNotice = ""
@@ -1912,7 +1997,7 @@ func (m *Model) resizeComposer() {
 }
 
 func (m *Model) loadDraftIntoComposer() {
-	if m.activeChan == nil || m.editingTS != "" {
+	if m.activeChan == nil || m.editingTS != "" || m.focus == focusComposer {
 		return
 	}
 	tts := ""
@@ -2060,6 +2145,11 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.modal = modalHelp
 		return m, nil
+	case "A", "ctrl+a":
+		return m, m.launchAgentHandoffCmd()
+	case "ctrl+u":
+		m.openModal(modalUpload, "Path to file to upload…")
+		return m, nil
 	case ",", "S":
 		m.modal = modalSettings
 		m.settingsIdx = 0
@@ -2133,10 +2223,23 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.cycleWorkspace()
 		return m, m.loadBootstrapCmd()
 	case "r":
-		if m.activeChan != nil {
-			return m, tea.Batch(m.loadBootstrapCmd(), m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, true))
+		cmds := []tea.Cmd{
+			m.setStatus("Syncing with Slack…"),
+			func() tea.Msg {
+				ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
+				defer cancel()
+				_ = m.client.Call(ctx, "sync", nil, nil)
+				return actionResultMsg{status: "Synced", reInbox: true}
+			},
+			m.loadBootstrapCmd(),
 		}
-		return m, m.loadBootstrapCmd()
+		if m.activeChan != nil {
+			cmds = append(cmds, m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, true))
+			if m.threadOpen && m.threadTS != "" {
+				cmds = append(cmds, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, m.threadTS, true))
+			}
+		}
+		return m, tea.Batch(cmds...)
 	case "m":
 		if m.focus == focusSidebar {
 			if row := m.selectedSidebarRow(); row != nil && row.thread != nil {
@@ -2195,9 +2298,6 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			ch := *target
 			return m, m.setChannelMuted(ch, !ch.IsMuted)
 		}
-	case "A":
-		m.openModal(modalUpload, "Path to file to upload…")
-		return m, nil
 	case "V":
 		return m, m.pasteClipboardImageCmd()
 	case "p":
@@ -2476,7 +2576,8 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 	if m.activeChan == nil {
 		return m, nil
 	}
-	text := m.expandComposerWireTokens(strings.TrimSpace(m.composer.Value()))
+	rawVal := strings.TrimSpace(m.composer.Value())
+	text := m.expandComposerWireTokens(rawVal)
 	m.composerWireMap = make(map[string]string)
 	m.clearComposerAutocomplete()
 	ch := *m.activeChan
@@ -2490,7 +2591,8 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 		m.pendingFiles = nil
 		m.composer.SetValue("")
 		m.setFocus(focusTimeline)
-		return m, func() tea.Msg {
+		sendingCmd := m.setStatus("Uploading…")
+		return m, tea.Batch(sendingCmd, func() tea.Msg {
 			for i, fp := range files {
 				comment := ""
 				if i == 0 {
@@ -2503,7 +2605,7 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 					FilePath: fp,
 					Comment:  comment,
 				}, nil); err != nil {
-					return actionResultMsg{err: err}
+					return actionResultMsg{err: err, restoreText: rawVal, restoreFiles: files[i:]}
 				}
 			}
 			label := filepath.Base(files[0])
@@ -2511,7 +2613,7 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 				label = fmt.Sprintf("%d files", len(files))
 			}
 			return actionResultMsg{status: "Uploaded " + label + " to " + ch.DisplayName, reload: true}
-		}
+		})
 	}
 
 	if text == "" {
@@ -2523,28 +2625,47 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 		m.editingTS = ""
 		m.composer.SetValue("")
 		m.setFocus(focusTimeline)
-		return m, func() tea.Msg {
+		sendingCmd := m.setStatus("Saving edit…")
+		return m, tea.Batch(sendingCmd, func() tea.Msg {
 			err := m.client.Call(m.ctx, "edit", rpc.EditParams{
 				TeamID:  ch.TeamID,
 				Channel: ch.ID,
 				TS:      editTS,
 				Text:    text,
 			}, nil)
-			return actionResultMsg{status: "Edited message", err: err, reload: true}
-		}
+			return actionResultMsg{status: "Edited message", err: err, reload: true, restoreText: rawVal, restoreEditTS: editTS}
+		})
 	}
 
 	m.composer.SetValue("")
-	m.setFocus(focusTimeline)
-	return m, func() tea.Msg {
+	draftKey := ch.TeamID + "/" + ch.ID + "/" + tts
+	_, hadDraft := m.draftsByKey[draftKey]
+	if hadDraft {
+		delete(m.draftsByKey, draftKey)
+		m.rebuildSidebarRows()
+	}
+	if m.threadOpen {
+		m.setFocus(focusThread)
+	} else {
+		m.setFocus(focusTimeline)
+	}
+	sendingCmd := m.setStatus("Sending…")
+	return m, tea.Batch(sendingCmd, func() tea.Msg {
 		err := m.client.Call(m.ctx, "send", rpc.SendParams{
 			TeamID:   ch.TeamID,
 			Channel:  ch.ID,
 			Text:     text,
 			ThreadTS: tts,
 		}, nil)
-		return actionResultMsg{status: "Sent to " + ch.DisplayName, err: err, reload: true, reInbox: true}
-	}
+		if err == nil && hadDraft {
+			_ = m.client.Call(m.ctx, "draft_delete", rpc.DraftDeleteParams{
+				TeamID:   ch.TeamID,
+				Channel:  ch.ID,
+				ThreadTS: tts,
+			}, nil)
+		}
+		return actionResultMsg{status: "Sent to " + ch.DisplayName, err: err, reload: true, reInbox: true, restoreText: rawVal}
+	})
 }
 
 func (m *Model) openExternalEditorCmd() tea.Cmd {
@@ -2919,8 +3040,8 @@ func (m *Model) footerText() string {
 	if len(m.navForward) > 0 {
 		navHint += k("B") + " fwd · "
 	}
-	return fmt.Sprintf("%s%s%s %s · %s jump · %s reply · %s copy · %s read · %s mute · %s settings · %s help",
-		prefix, navHint, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("y"), k("m"), k("M"), k(","), k("?"))
+	return fmt.Sprintf("%s%s%s %s · %s jump · %s reply · %s agent · %s copy · %s read · %s mute · %s settings · %s help",
+		prefix, navHint, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("A"), k("y"), k("m"), k("M"), k(","), k("?"))
 }
 
 func (m *Model) currentNavLocation() (navLocation, bool) {
@@ -3860,7 +3981,8 @@ func (m *Model) renderModal() string {
 			"  i / a          Focus message composer (Enter sends, Alt+Enter newline)",
 			"  Tab            Autocomplete @user, #channel, :emoji: (or cycle panes)",
 			"  Ctrl+E         Compose message in $EDITOR",
-			"  /              Search (Ctrl+R toggles remote Slack search)",
+			"  /              Telescope Search (Hybrid/Local/Semantic/Slack Remote, Tab switches mode)",
+			"  A / Ctrl+A     Agent Handoff: open interactive Claude/Codex/Agy split with full thread context + draft-back",
 			"  t / Enter      Open thread for selected message",
 			"  +              Visual emoji picker (react to selected message)",
 			"  Alt+E / Ctrl+O Visual emoji picker while composing (inserts emoji)",
@@ -3869,7 +3991,7 @@ func (m *Model) renderModal() string {
 			"  o              Open link, Huddle, or attachment (OS opener / rex open)",
 			"  v              Fullscreen image preview (Kitty Graphics or half-blocks fallback)",
 			"  Ctrl+V / V     Paste screenshot directly from clipboard (macOS / Linux)",
-			"  A / drag-drop  Drop screenshot or file anywhere on pane to upload",
+			"  Ctrl+U / drop  Upload file path or drag-and-drop screenshot/file anywhere on pane",
 			"  m              Mark channel read",
 			"  M              Mute / unmute channel (syncs to Slack & hides from Unreads)",
 			"  p / f          Pop out to Tab (`p`) or Floating Pane (`f`) [Rex/tmux/Zellij/Kitty]",

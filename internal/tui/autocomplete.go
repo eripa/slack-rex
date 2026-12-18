@@ -387,6 +387,8 @@ func (m *Model) renderAutocompletePopup(w int) string {
 
 	title := "Mentions"
 	switch m.acTrigger {
+	case 'A':
+		title = "✦ AI Commands (runs in background)"
 	case '#':
 		title = "Channels"
 	case ':':

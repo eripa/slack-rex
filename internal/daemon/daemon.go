@@ -93,6 +93,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err := d.paths.EnsureDirs(); err != nil {
 		return err
 	}
+	if d.paths.DataDir != "" {
+		lock, err := acquireInstanceLock(filepath.Join(d.paths.DataDir, "daemon.lock"))
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
+	}
 	_ = os.WriteFile(d.paths.PIDPath, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	defer os.Remove(d.paths.PIDPath)
 
@@ -104,9 +111,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.startWorkspace(runCtx, creds)
 	}
 
-	// Periodic lightweight count reconciliation every 3 minutes in case a WS frame was missed.
+	// Periodic lightweight count reconciliation every 60s in case a WS frame was missed.
 	go func() {
-		ticker := time.NewTicker(3 * time.Minute)
+		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -332,6 +339,7 @@ func (d *Daemon) syncAllCounts(ctx context.Context) {
 	d.mu.RUnlock()
 	for _, rt := range rts {
 		d.syncCounts(ctx, rt)
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: rt.creds.TeamID})
 	}
 }
 
@@ -421,6 +429,9 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 
 		selfID := d.selfUserID(ev.TeamID)
 		isThreadOnly := ev.Message.ThreadTS != "" && ev.Message.ThreadTS != ev.TS && ev.Message.Subtype != "thread_broadcast"
+		if isThreadOnly {
+			_ = d.store.BumpThreadReply(ev.TeamID, ev.ChannelID, ev.Message.ThreadTS, ev.TS)
+		}
 		if ev.UserID != "" && ev.UserID != selfID {
 			isMention := containsMention(ev.Message.Text, selfID)
 			threadParticipates := false
@@ -566,7 +577,23 @@ func (d *Daemon) maybeDesktopNotify(ev slack.StreamEvent, isThreadOnly, threadPa
 		body = "Sent " + ev.Message.Files[0].Name
 	}
 	key := ev.TeamID + "/" + ev.ChannelID
-	go d.notifier.Notify(key, title, subtitle, body)
+	var clickArgs []string
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		clickArgs = []string{exe, "jump", "--team", ev.TeamID, "--channel", ev.ChannelID}
+		if isThreadOnly && ev.Message.ThreadTS != "" {
+			clickArgs = append(clickArgs, "--thread", ev.Message.ThreadTS)
+		}
+		if ev.TS != "" {
+			clickArgs = append(clickArgs, "--ts", ev.TS)
+		}
+	}
+	go d.notifier.NotifyAlert(notify.Alert{
+		Key:       key,
+		Title:     title,
+		Subtitle:  subtitle,
+		Body:      body,
+		ClickArgs: clickArgs,
+	})
 }
 
 func (d *Daemon) selfUserID(teamID string) string {
@@ -764,6 +791,29 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		return map[string]bool{"ok": true}, nil
 
+	case "navigate":
+		var p rpc.NavigateParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.ChannelID) == "" {
+			return nil, errors.New("channel_id is required")
+		}
+		teamID, chanID := p.TeamID, p.ChannelID
+		if ch, err := d.store.ResolveChannel(p.TeamID, p.ChannelID); err == nil {
+			teamID = ch.TeamID
+			chanID = ch.ID
+		}
+		delivered := d.rpcServer.SubscriberCount()
+		d.rpcServer.Broadcast(rpc.Event{
+			Type:      "navigate",
+			TeamID:    teamID,
+			ChannelID: chanID,
+			ThreadTS:  p.ThreadTS,
+			TS:        p.MessageTS,
+		})
+		return rpc.NavigateResult{Delivered: delivered}, nil
+
 	case "cloud_sync":
 		var p struct {
 			Action string `json:"action"` // push | pull
@@ -884,7 +934,8 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err != nil {
 			return nil, err
 		}
-		if p.Refresh || len(msgs) == 0 {
+		staleCache := len(msgs) == 0 || (ch.LatestTS != "" && msgs[len(msgs)-1].TS < ch.LatestTS)
+		if p.Refresh || staleCache {
 			if rt, rerr := d.getRuntime(ch.TeamID); rerr == nil {
 				if fetched, ferr := rt.client.ConversationsHistory(ctx, ch.ID, "", limit); ferr == nil {
 					for _, m := range fetched {
@@ -932,7 +983,15 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err != nil {
 			return nil, err
 		}
-		if p.Refresh || len(msgs) <= 1 {
+		threadStale := len(msgs) <= 1
+		if !threadStale && len(msgs) > 0 {
+			root := msgs[0]
+			latestCached := msgs[len(msgs)-1].TS
+			if (root.ReplyCount > 0 && len(msgs)-1 < root.ReplyCount) || (root.LatestReply != "" && latestCached < root.LatestReply) {
+				threadStale = true
+			}
+		}
+		if p.Refresh || threadStale {
 			if rt, rerr := d.getRuntime(ch.TeamID); rerr == nil {
 				if fetched, ferr := rt.client.ConversationsReplies(ctx, ch.ID, p.ThreadTS, 200); ferr == nil {
 					for _, m := range fetched {
@@ -967,7 +1026,12 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if msg.UserID == "" {
 			msg.UserID = rt.creds.UserID
 		}
-		_ = d.store.UpsertMessage(msg)
+		if err := d.store.UpsertMessage(msg); err != nil {
+			log.Printf("daemon: upsert sent message failed: %v", err)
+		}
+		if p.ThreadTS != "" && p.ThreadTS != msg.TS {
+			_ = d.store.BumpThreadReply(ch.TeamID, ch.ID, p.ThreadTS, msg.TS)
+		}
 		_ = d.store.DeleteDraft(ch.TeamID, ch.ID, p.ThreadTS)
 		_ = d.store.MarkChannelRead(ch.TeamID, ch.ID, msg.TS)
 		d.scheduleMarkRead(ch.TeamID, ch.ID, msg.TS, false)

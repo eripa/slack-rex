@@ -39,12 +39,15 @@ type Client struct {
 
 // NewClient creates a Slack API client for a workspace session.
 func NewClient(teamID, token, cookie string) *Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.IdleConnTimeout = 45 * time.Second
+	tr.ResponseHeaderTimeout = 20 * time.Second
 	return &Client{
 		teamID:     teamID,
 		token:      token,
 		cookie:     cookie,
 		baseURL:    defaultBaseURL,
-		httpClient: &http.Client{Timeout: 25 * time.Second},
+		httpClient: &http.Client{Timeout: 25 * time.Second, Transport: tr},
 		minGap:     120 * time.Millisecond, // gentle client-side pacing
 	}
 }
@@ -105,6 +108,21 @@ func isAuthError(code string) bool {
 	return false
 }
 
+func isRetryableTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "use of closed network connection") ||
+		strings.Contains(msg, "http2: server sent goaway")
+}
+
 // postForm calls a Slack API method with form-encoded parameters and decodes the JSON response.
 func (c *Client) postForm(ctx context.Context, method string, params url.Values, dst any) error {
 	if params == nil {
@@ -125,11 +143,22 @@ func (c *Client) postForm(ctx context.Context, method string, params url.Values,
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
+			// Retry transient stale keep-alive / connection reset errors after closing idle sockets.
+			if attempt < 2 && ctx.Err() == nil && isRetryableTransportErr(err) {
+				c.httpClient.CloseIdleConnections()
+				time.Sleep(time.Duration(attempt+1) * 250 * time.Millisecond)
+				continue
+			}
 			return fmt.Errorf("slack %s: %w", method, err)
 		}
 		body, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if readErr != nil {
+			if attempt < 2 && ctx.Err() == nil && method != "chat.postMessage" {
+				c.httpClient.CloseIdleConnections()
+				time.Sleep(time.Duration(attempt+1) * 250 * time.Millisecond)
+				continue
+			}
 			return fmt.Errorf("slack %s read: %w", method, readErr)
 		}
 
@@ -141,6 +170,17 @@ func (c *Client) postForm(ctx context.Context, method string, params url.Values,
 				}
 			}
 			t := time.NewTimer(time.Duration(retryAfter) * time.Second)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+				continue
+			}
+		}
+
+		if resp.StatusCode >= 500 && attempt < 2 && method != "chat.postMessage" {
+			t := time.NewTimer(time.Duration(attempt+1) * 500 * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				t.Stop()

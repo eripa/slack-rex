@@ -986,3 +986,81 @@ func TestTelescopeSplitSearchModal(t *testing.T) {
 		t.Fatalf("expected second Tab to switch to semantic mode, got %q", m.activeSearchMode())
 	}
 }
+
+func TestAgentHandoffAndLiveDraftBack(t *testing.T) {
+	// 1. Composer autocomplete no longer hijacks @ai — @ only completes Slack users/broadcasts.
+	if trig, _, _, ok := detectAutocompleteTrigger("@ai summarize"); ok && trig == 'A' {
+		t.Fatalf("expected @ai composer hack to be completely removed")
+	}
+
+	// 2. Handoff brief includes selected message marker, links, exact draft command, and user voice samples.
+	ch := store.Channel{TeamID: "T1", TeamName: "Acme", ID: "C1", DisplayName: "#engineering", Kind: "channel"}
+	msgs := []store.Message{
+		{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", UserID: "U1", AuthorName: "Kevin", Text: "yeah looks good, merging now"},
+		{TeamID: "T1", ChannelID: "C1", TS: "1700001005.000200", UserID: "U2", AuthorName: "Alice", Text: "Can you check https://github.com/acme/repo/pull/42 before deploy?"},
+	}
+	brief := buildAgentHandoffBrief(handoffInput{
+		SlackBin: "/usr/local/bin/slack-rex",
+		Channel:  ch,
+		IsThread: true,
+		ThreadTS: "1700001000.000100",
+		SelTS:    "1700001005.000200",
+		SelfID:   "U1",
+		SelfName: "Kevin",
+		Messages: msgs,
+	})
+	for _, want := range []string{
+		"# Slack Handoff — #engineering (Thread)",
+		"/usr/local/bin/slack-rex draft --team T1 --thread 1700001000.000100 C1",
+		"https://github.com/acme/repo/pull/42",
+		"<<< SELECTED MESSAGE",
+		"yeah looks good, merging now",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Fatalf("expected handoff brief to contain %q, got:\n%s", want, brief)
+		}
+	}
+
+	// 3. Agent CLI argv shapes per agent.
+	if got := buildAgentArgv("claude", "/bin/claude", "hi"); len(got) != 2 || got[0] != "/bin/claude" || got[1] != "hi" {
+		t.Fatalf("unexpected claude argv: %+v", got)
+	}
+	if got := buildAgentArgv("agy", "/bin/agy", "hi"); len(got) != 3 || got[1] != "-i" || got[2] != "hi" {
+		t.Fatalf("unexpected agy argv: %+v", got)
+	}
+	if got := buildAgentArgv("opencode", "/bin/opencode", "hi"); len(got) != 3 || got[1] != "--prompt" {
+		t.Fatalf("unexpected opencode argv: %+v", got)
+	}
+
+	// 4. Live draft-back: when an agent stages a draft via `slack-rex draft`, bootstrapMsg
+	// auto-populates an empty composer on the active channel without clobbering active typing.
+	m := NewModel(Options{SocketPath: "test"})
+	m.client = nil
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	m.channels = []store.Channel{ch}
+	m.channelByID = map[string]store.Channel{"C1": ch}
+	m.activeChan = &ch
+	m.messages = msgs
+
+	m.Update(bootstrapMsg{
+		channels: []store.Channel{ch},
+		drafts: []store.Draft{
+			{TeamID: "T1", ChannelID: "C1", ThreadTS: "", Text: "Checked PR #42 — LGTM, good to deploy!", Source: "agent"},
+		},
+	})
+	if got := m.composer.Value(); got != "Checked PR #42 — LGTM, good to deploy!" {
+		t.Fatalf("expected live agent draft to populate empty composer, got %q", got)
+	}
+
+	// If user is typing something else, a subsequent draft update must NOT clobber their composer.
+	m.composer.SetValue("wait hold on")
+	m.Update(bootstrapMsg{
+		channels: []store.Channel{ch},
+		drafts: []store.Draft{
+			{TeamID: "T1", ChannelID: "C1", ThreadTS: "", Text: "Updated agent draft", Source: "agent"},
+		},
+	})
+	if got := m.composer.Value(); got != "wait hold on" {
+		t.Fatalf("expected non-empty composer not to be clobbered, got %q", got)
+	}
+}
