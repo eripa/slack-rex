@@ -172,7 +172,7 @@ func (m *Model) settingsItems() []settingsItem {
 		{id: "unreads_only", label: "Default sidebar view", value: sidebarMode, hint: "Applies now and on next launch"},
 		{id: "muted_channels", label: "Muted channels", value: mutedLabel, hint: "View and unmute hidden channels"},
 		{id: "embed_provider", label: "Semantic search", value: embedLabel, hint: "Embeddings backend for Hybrid & Semantic search"},
-		{id: "ai_provider", label: "AI Copilot (Ctrl+A)", value: aiLabel, hint: "Summarize threads, draft replies & catch-up briefings"},
+		{id: "ai_provider", label: "AI Assistant (@ai)", value: aiLabel, hint: "Background @ai draft / summarize / catchup / ask"},
 		{id: "desktop_notify", label: "Desktop notifications", value: onOff(m.cfg.DesktopNotifications), hint: "Native macOS/Linux alerts for DMs, @mentions & threads"},
 		{id: "notify_dms", label: "Notify on DMs", value: onOff(m.cfg.NotifyDMs), hint: "Desktop & Rex alerts for direct messages"},
 		{id: "notify_mentions", label: "Notify on @mentions", value: onOff(m.cfg.NotifyMentions), hint: "Rex OSC 7501 pills for mentions"},

@@ -26,6 +26,11 @@ func detectAutocompleteTrigger(val string) (trigger byte, query string, tokenSta
 	if val == "" {
 		return 0, "", 0, false
 	}
+	// Special-case "@ai <subcommand>" at the start of the composer so typing "@ai " shows AI commands!
+	lowVal := strings.ToLower(val)
+	if strings.HasPrefix(lowVal, "@ai ") && !strings.Contains(val[4:], " ") && !strings.Contains(val[4:], "\n") {
+		return 'A', val[4:], 0, true
+	}
 	// Find start of current word (after whitespace, newline, '(', or '[').
 	start := strings.LastIndexAny(val, " \t\n([") + 1
 	word := val[start:]
@@ -101,12 +106,63 @@ func (m *Model) buildAutocompleteCandidates(trigger byte, query string, limit in
 	q := strings.ToLower(strings.TrimSpace(query))
 
 	switch trigger {
+	case 'A':
+		// Subcommand autocomplete after typing "@ai " in the composer.
+		cmds := []struct {
+			sub, desc string
+		}{
+			{"draft", "Draft a reply in background (stages into composer)"},
+			{"summarize", "Summarize this channel/thread in background"},
+			{"catchup", "Catch-up briefing across all unread mentions, DMs & threads"},
+		}
+		var res []acCandidate
+		for _, c := range cmds {
+			if q == "" || strings.HasPrefix(c.sub, q) || strings.Contains(c.sub, q) {
+				res = append(res, acCandidate{
+					kind:       'A',
+					icon:       "✦ ",
+					iconStyle:  m.styles.itemActive,
+					label:      "@ai " + c.sub,
+					meta:       c.desc,
+					insertText: "@ai " + c.sub,
+				})
+			}
+		}
+		return res
+
 	case '@':
 		type rankedUser struct {
 			cand  acCandidate
 			score int // lower is better
 		}
 		var out []rankedUser
+		// Native background @ai assistant commands right at top when typing @a / @ai!
+		aiCmds := []struct {
+			handle, desc string
+		}{
+			{"ai draft", "Background AI: draft reply into composer"},
+			{"ai summarize", "Background AI: summarize this channel/thread"},
+			{"ai catchup", "Background AI: unread catch-up briefing"},
+		}
+		for _, ac := range aiCmds {
+			if q == "" || strings.HasPrefix("ai", q) || strings.HasPrefix(ac.handle, q) || strings.Contains(ac.handle, q) {
+				sc := 22
+				if q != "" && (strings.HasPrefix("ai", q) || strings.HasPrefix(ac.handle, q)) {
+					sc = -5 // float @ai to top when user types @a or @ai
+				}
+				out = append(out, rankedUser{
+					cand: acCandidate{
+						kind:       '@',
+						icon:       "✦ ",
+						iconStyle:  m.styles.itemActive,
+						label:      "@" + ac.handle,
+						meta:       ac.desc,
+						insertText: "@" + ac.handle,
+					},
+					score: sc,
+				})
+			}
+		}
 		// Workspace broadcast specials.
 		specials := []struct {
 			handle, desc, wire string
@@ -387,6 +443,8 @@ func (m *Model) renderAutocompletePopup(w int) string {
 
 	title := "Mentions"
 	switch m.acTrigger {
+	case 'A':
+		title = "✦ AI Commands (runs in background)"
 	case '#':
 		title = "Channels"
 	case ':':

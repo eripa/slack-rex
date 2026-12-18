@@ -55,7 +55,6 @@ const (
 	modalConfirmQuit
 	modalImagePreview
 	modalSettings
-	modalAI
 )
 
 // sidebarRow is either a non-selectable section header or a selectable channel/thread entry.
@@ -335,14 +334,9 @@ type Model struct {
 	searchIndexedCount     int
 	searchTotalCount       int
 	searchSemanticNote     string
-	aiIdx                  int
-	aiLoading              bool
-	aiAction               string
-	aiResult               string
-	aiProviderLabel        string
-	aiScroll               int
-	aiSeq                  uint64
-	aiInputFocused         bool
+	aiActiveJobs           int
+	aiRunningLabel         string
+	aiEphemeral            map[string][]store.Message
 	navBack                []navLocation
 	navForward             []navLocation
 	pendingJump            *searchJump // search hit to select once its channel/thread loads
@@ -468,6 +462,7 @@ func NewModel(opts Options) *Model {
 		sidebarFilter:      sf,
 		acDismissedAt:      -1,
 		composerWireMap:    make(map[string]string),
+		aiEphemeral:        make(map[string][]store.Message),
 		inlineImages:       make(map[string]*inlineImageState),
 		avatars:            make(map[string]*avatarState),
 		emojiImgLoading:    make(map[string]bool),
@@ -1306,20 +1301,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case aiResultMsg:
-		if msg.seq != 0 && msg.seq != m.aiSeq {
-			return m, nil
-		}
-		m.aiLoading = false
-		if msg.provider != "" {
-			m.aiProviderLabel = msg.provider
-		}
-		if msg.err != nil {
-			return m, m.setError(msg.err.Error())
-		}
-		m.aiResult = msg.text
-		m.aiScroll = 0
-		return m, nil
+	case aiJobResultMsg:
+		return m, m.handleAIJobResult(msg)
 
 	case actionResultMsg:
 		if msg.err != nil {
@@ -1514,14 +1497,6 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	if mouse.Button == tea.MouseWheelDown {
 		delta = 1
 	} else if mouse.Button != tea.MouseWheelUp {
-		return m, nil
-	}
-	if m.modal == modalAI && m.aiResult != "" {
-		next := m.aiScroll + delta*2
-		if next < 0 {
-			next = 0
-		}
-		m.aiScroll = next
 		return m, nil
 	}
 	if m.modal == modalSearch {
@@ -1793,13 +1768,6 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 		for _, r := range m.modalItemHits {
 			if r.contains(x, y) {
 				return m.handleSettingsClick(r.idx)
-			}
-		}
-
-	case modalAI:
-		for _, r := range m.modalItemHits {
-			if r.contains(x, y) {
-				return m.handleAIClick(r.idx)
 			}
 		}
 
@@ -2100,7 +2068,15 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.modal = modalHelp
 		return m, nil
 	case "ctrl+a":
-		m.openAIModal()
+		// Non-blocking native @ai shortcut: focus composer with "@ai " so inline command autocomplete opens!
+		m.composer.SetValue("@ai ")
+		m.composer.CursorEnd()
+		m.setFocus(focusComposer)
+		return m, nil
+	case "x":
+		if m.clearEphemeralAIForActive() {
+			return m, m.setStatus("Dismissed AI note")
+		}
 		return m, nil
 	case ",", "S":
 		m.modal = modalSettings
@@ -2518,7 +2494,19 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 	if m.activeChan == nil {
 		return m, nil
 	}
-	text := m.expandComposerWireTokens(strings.TrimSpace(m.composer.Value()))
+	rawVal := strings.TrimSpace(m.composer.Value())
+	if action, arg, ok := parseAIComposerCommand(rawVal); ok {
+		m.composer.SetValue("")
+		m.composerWireMap = make(map[string]string)
+		m.clearComposerAutocomplete()
+		if m.threadOpen {
+			m.setFocus(focusThread)
+		} else {
+			m.setFocus(focusTimeline)
+		}
+		return m, m.launchBackgroundAICmd(action, arg)
+	}
+	text := m.expandComposerWireTokens(rawVal)
 	m.composerWireMap = make(map[string]string)
 	m.clearComposerAutocomplete()
 	ch := *m.activeChan
@@ -2628,20 +2616,8 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.settingsMutedView = false
 			return m, nil
 		}
-		if m.modal == modalAI && m.aiInputFocused {
-			m.aiInputFocused = false
-			m.modalInput.Blur()
-			return m, nil
-		}
-		if m.modal == modalAI && m.aiResult != "" && !m.aiLoading {
-			m.aiResult = ""
-			m.aiScroll = 0
-			return m, nil
-		}
 		m.modal = modalNone
 		m.settingsMutedView = false
-		m.aiLoading = false
-		m.aiInputFocused = false
 		m.modalInput.Blur()
 		return m, nil
 	}
@@ -2655,9 +2631,6 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case modalSettings:
 		return m.handleSettingsKey(key)
-
-	case modalAI:
-		return m.handleAIKey(msg)
 
 	case modalImagePreview:
 		if key == "o" && m.previewPath != "" {
@@ -2959,6 +2932,16 @@ func (m *Model) footerText() string {
 	}
 	if m.statusLine != "" {
 		return m.statusLine
+	}
+	if m.aiActiveJobs > 0 {
+		label := "✦ AI working in background…"
+		if m.aiRunningLabel != "" {
+			label = fmt.Sprintf("✦ AI %s… (background)", m.aiRunningLabel)
+		}
+		if m.aiActiveJobs > 1 {
+			label = fmt.Sprintf("✦ %d AI jobs running in background…", m.aiActiveJobs)
+		}
+		return m.styles.itemActive.Render(label)
 	}
 	k := m.styles.statusKey.Render
 	modeLabel := "all"
@@ -3330,7 +3313,11 @@ func (m *Model) renderTimelinePane(originX, w, h int) string {
 		lastRead = m.activeChan.LastRead
 	}
 	baseY := 1 + headerH
-	msgView := m.renderMessageList(m.messages, m.msgIdx, m.focus == focusTimeline, lastRead, originX, w, innerW, listH, baseY, m.timelineHitY, m.timelineThreadY, &m.timelineScroll, m.timelineManualScroll, &m.timelineMaxScroll, &m.timelineCache)
+	visMsgs := m.messages
+	if m.activeChan != nil {
+		visMsgs = m.visibleMessagesWithEphemeral(m.messages, m.activeChan.TeamID, m.activeChan.ID, "")
+	}
+	msgView := m.renderMessageList(visMsgs, m.msgIdx, m.focus == focusTimeline, lastRead, originX, w, innerW, listH, baseY, m.timelineHitY, m.timelineThreadY, &m.timelineScroll, m.timelineManualScroll, &m.timelineMaxScroll, &m.timelineCache)
 	if !m.threadOpen {
 		m.composerRect = clickRect{x1: originX, y1: baseY + listH, x2: originX + w, y2: h}
 	}
@@ -3365,7 +3352,11 @@ func (m *Model) renderThreadPane(originX, w, h int) string {
 		listH = 4
 	}
 	baseY := 1 + headerH
-	msgView := m.renderMessageList(m.threadMsgs, m.threadIdx, m.focus == focusThread, "", originX, w, innerW, listH, baseY, m.threadHitY, nil, &m.threadScroll, m.threadManualScroll, &m.threadMaxScroll, &m.threadCache)
+	visThread := m.threadMsgs
+	if m.activeChan != nil {
+		visThread = m.visibleMessagesWithEphemeral(m.threadMsgs, m.activeChan.TeamID, m.activeChan.ID, m.threadTS)
+	}
+	msgView := m.renderMessageList(visThread, m.threadIdx, m.focus == focusThread, "", originX, w, innerW, listH, baseY, m.threadHitY, nil, &m.threadScroll, m.threadManualScroll, &m.threadMaxScroll, &m.threadCache)
 	m.composerRect = clickRect{x1: originX, y1: baseY + listH, x2: originX + w, y2: h}
 	body := lipgloss.JoinVertical(lipgloss.Left, header, msgView, compView)
 	if bLines := strings.Split(body, "\n"); len(bLines) > h-2 {
@@ -3918,7 +3909,7 @@ func (m *Model) renderModal() string {
 			"  Tab            Autocomplete @user, #channel, :emoji: (or cycle panes)",
 			"  Ctrl+E         Compose message in $EDITOR",
 			"  /              Telescope Search (Hybrid/Local/Semantic/Slack Remote, Tab switches mode)",
-			"  Ctrl+A         AI Copilot (summarize thread/channel, draft reply, unread catch-up)",
+			"  @ai / Ctrl+A   Background AI in composer (@ai draft, @ai summarize, @ai catchup, @ai <question>; x dismisses)",
 			"  t / Enter      Open thread for selected message",
 			"  +              Visual emoji picker (react to selected message)",
 			"  Alt+E / Ctrl+O Visual emoji picker while composing (inserts emoji)",
@@ -3942,9 +3933,6 @@ func (m *Model) renderModal() string {
 
 	case modalSettings:
 		content, relHits = m.renderSettingsModal()
-
-	case modalAI:
-		content, relHits = m.renderAIModal()
 
 	case modalConfirmDelete:
 		content = "Delete selected Slack message?\n\nPress y / Enter to confirm, Esc to cancel."

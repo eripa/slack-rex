@@ -987,7 +987,7 @@ func TestTelescopeSplitSearchModal(t *testing.T) {
 	}
 }
 
-func TestAICopilotModalAndInsertToComposer(t *testing.T) {
+func TestNativeBackgroundAICommands(t *testing.T) {
 	m := NewModel(Options{SocketPath: "test"})
 	m.client = nil
 	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
@@ -997,40 +997,55 @@ func TestAICopilotModalAndInsertToComposer(t *testing.T) {
 	m.activeChan = &ch
 	m.messages = []store.Message{{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", AuthorName: "Alice", Text: "Ready to ship?"}}
 
-	// Open AI Copilot modal via Ctrl+A.
+	// 1. Ctrl+A opens ZERO blocking modal — focuses composer with "@ai " and inline autocomplete!
 	m.Update(tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl})
-	if m.modal != modalAI {
-		t.Fatalf("expected modalAI on Ctrl+A, got %v", m.modal)
+	if m.modal != modalNone || m.focus != focusComposer || m.composer.Value() != "@ai " {
+		t.Fatalf("expected Ctrl+A to focus composer with '@ai ' (no modal), got modal=%v focus=%v val=%q", m.modal, m.focus, m.composer.Value())
 	}
-	menuPlain := ansi.Strip(m.View().Content)
-	if !strings.Contains(menuPlain, "AI Copilot") || !strings.Contains(menuPlain, "Summarize #engineering") || !strings.Contains(menuPlain, "Draft reply") || !strings.Contains(menuPlain, "Catch me up") {
-		t.Fatalf("expected AI Copilot menu options:\n%s", menuPlain)
-	}
-
-	// Press 'p' inside the AI Copilot modal to switch provider (auto -> claude-cli).
-	m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
-	if m.cfg.AIProvider != "claude-cli" {
-		t.Fatalf("expected 'p' to switch AI provider to claude-cli, got %q", m.cfg.AIProvider)
+	if !m.acActive || m.acTrigger != 'A' || len(m.acItems) < 3 {
+		t.Fatalf("expected inline @ai autocomplete dropdown, active=%v trigger=%q items=%d", m.acActive, m.acTrigger, len(m.acItems))
 	}
 
-	// Simulate receiving an AI draft reply and inserting it into the composer with Enter.
-	m.aiSeq = 1
-	m.aiLoading = true
-	m.aiAction = "draft"
-	m.Update(aiResultMsg{seq: 1, action: "draft", provider: "claude-cli · default", text: "Yep, shipping right after standup!"})
-	if m.aiLoading || m.aiResult != "Yep, shipping right after standup!" {
-		t.Fatalf("unexpected AI result state: loading=%v result=%q", m.aiLoading, m.aiResult)
+	// 2. Submitting "@ai summarize" runs completely in background (clears composer, no modal, increments aiActiveJobs).
+	m.composer.SetValue("@ai summarize")
+	m.clearComposerAutocomplete()
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil || m.modal != modalNone || m.aiActiveJobs != 1 || m.composer.Value() != "" {
+		t.Fatalf("expected non-blocking background AI launch, modal=%v jobs=%d val=%q", m.modal, m.aiActiveJobs, m.composer.Value())
 	}
-	resPlain := ansi.Strip(m.View().Content)
-	if !strings.Contains(resPlain, "Insert into Composer") || !strings.Contains(resPlain, "shipping right after standup") {
-		t.Fatalf("expected AI draft preview modal:\n%s", resPlain)
+	if !strings.Contains(m.footerText(), "summarizing #engineering") {
+		t.Fatalf("expected background status in footer, got %q", m.footerText())
 	}
 
-	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	if m.modal != modalNone || m.focus != focusComposer {
-		t.Fatalf("expected Enter on AI result to close modal and focus composer, modal=%v focus=%v", m.modal, m.focus)
+	// 3. When summarize finishes, it injects an inline "only visible to you" ephemeral message into the timeline!
+	m.Update(aiJobResultMsg{
+		action: "summarize", teamID: "T1", channelID: "C1", channelName: "#engineering",
+		provider: "claude-cli · haiku", text: "• Alice asked if we are ready to ship.",
+	})
+	if m.aiActiveJobs != 0 {
+		t.Fatalf("expected aiActiveJobs back to 0, got %d", m.aiActiveJobs)
 	}
+	plain := ansi.Strip(m.renderTimelinePane(0, 90, 30))
+	if !strings.Contains(plain, "only visible to you") || !strings.Contains(plain, "ready to ship") {
+		t.Fatalf("expected inline ephemeral AI summary in timeline:\n%s", plain)
+	}
+	// Pressing 'x' dismisses the ephemeral AI note cleanly.
+	m.setFocus(focusTimeline)
+	m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	if len(m.aiEphemeral["T1/C1/"]) != 0 {
+		t.Fatalf("expected 'x' to dismiss ephemeral AI note")
+	}
+
+	// 4. When @ai draft finishes, it stages the draft and populates the empty composer automatically!
+	m.aiActiveJobs = 1
+	m.Update(aiJobResultMsg{
+		action: "draft", teamID: "T1", channelID: "C1", channelName: "#engineering",
+		provider: "claude-cli · haiku", text: "Yep, shipping right after standup!",
+	})
 	if got := m.composer.Value(); got != "Yep, shipping right after standup!" {
-		t.Fatalf("expected composer pre-filled with AI draft, got %q", got)
+		t.Fatalf("expected background @ai draft to populate composer, got %q", got)
+	}
+	if _, ok := m.draftsByKey["T1/C1/"]; !ok {
+		t.Fatalf("expected draft recorded in draftsByKey")
 	}
 }

@@ -134,7 +134,7 @@ Open TUI sessions automatically reconnect when the daemon restarts (press `U` in
 | `m` / `M` | Mark channel read (`m`) · Mute / unmute channel synced to Slack (`M`) |
 | `e` / `d` | Edit or delete selected message |
 | `/` | Telescope **Search** (Hybrid FTS5 + Semantic vectors + Slack Remote; `in:#chan`, `from:@user`, `is:thread`, `has:file`) |
-| `Ctrl+A` | **AI Copilot** — summarize active thread/channel (`s`), draft reply into composer (`d`), or unread catch-up briefing (`c`) |
+| `@ai` / `Ctrl+A` | Non-blocking background AI in composer (`@ai draft <hint>`, `@ai summarize`, `@ai catchup`, `@ai <question>`; `x` dismisses) |
 | `p` / `f` | Pop out active channel/thread to a **Tab** (`p`) or **Floating Pane** (`f`) in Rex, tmux, Zellij, Kitty, or WezTerm |
 | `,` / `S` | Open interactive **Settings** screen (notifications, copy-on-select, auto-update, cloud sync, daemon) |
 | `[` / `w` / `r` / `U` | Toggle sidebar (`[`) · Cycle workspace (`w`) · Refresh (`r`) · Live update (`U`) |
@@ -184,9 +184,16 @@ slack-rex draft set "#general" --source agent "Draft reply for human review"
 slack-rex watch                          # Headless OSC 7501 watcher (zero UI, pure Rex badges)
 ```
 
-### 3. In-TUI AI Copilot (`Ctrl+A`)
+### 3. Native Background `@ai` Commands (Zero Blocking Popups)
 
-Press **`Ctrl+A`** inside the TUI to **Summarize** the active thread/channel (`s`), **Draft a reply** straight into your composer (`d`, with optional guidance `g`), or run an **Unread Catch-Up Briefing** (`c`). Auto-detects `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, local **Ollama**, or your signed-in **Claude Code CLI** (`claude`) — configurable anytime in **Settings (`,`)**.
+Type **`@ai`** right inside any channel or thread composer (or press **`Ctrl+A`** to pre-fill `@ai ` with inline autocomplete) — it runs **asynchronously in the background** so you can keep reading and switching channels:
+
+- **`@ai draft <optional guidance>`** — drafts a reply in the background and stages it as an `🤖 Agent draft` right into that channel/thread's composer (`✎` badge if you switched away)
+- **`@ai summarize`** — drops an ephemeral *"only visible to you"* summary right into the thread/channel (`x` dismisses, `y` copies)
+- **`@ai catchup`** — builds a prioritized briefing across all unread mentions, DMs & threads
+- **`@ai <any question>`** — asks AI about the active conversation
+
+Auto-detects `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, local **Ollama**, or your signed-in **Claude Code CLI** (`~/.local/bin/claude`, fast `haiku` mode) — pick your preferred provider anytime in **Settings (`,`) → AI Assistant (@ai)**.
 
 ---
 

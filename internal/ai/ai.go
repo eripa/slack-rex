@@ -175,6 +175,23 @@ func BuildDraftReplyPrompt(channelName string, isThread bool, msgs []store.Messa
 	return sys, user.String()
 }
 
+// BuildAskPrompt creates prompts to answer an ad-hoc question about the active channel or thread.
+func BuildAskPrompt(channelName string, isThread bool, msgs []store.Message, selfName, question string) (string, string) {
+	scope := "Slack channel " + channelName
+	if isThread {
+		scope = "Slack thread in " + channelName
+	}
+	sys := "You are a concise, sharp Slack assistant embedded in a terminal client. Answer the user's question directly in clean plain text (no markdown tables). Be brief and cite speakers when relevant."
+	var user strings.Builder
+	fmt.Fprintf(&user, "Question about %s", scope)
+	if selfName != "" {
+		fmt.Fprintf(&user, " (from %s)", selfName)
+	}
+	fmt.Fprintf(&user, ": %s\n\nRecent messages:\n", strings.TrimSpace(question))
+	user.WriteString(formatTranscript(msgs, 50, 12000))
+	return sys, user.String()
+}
+
 // BuildCatchupPrompt creates prompts for an executive briefing across all unread inbox items.
 func BuildCatchupPrompt(entries []DigestEntry, selfName string) (string, string) {
 	sys := "You are a concise executive assistant embedded in a Slack terminal client. Produce a scannable catch-up briefing in plain text bullets (no tables). Prioritize what actually needs a response."
@@ -543,13 +560,21 @@ func (p *claudeCLIProvider) Model() string {
 	if p.model != "" {
 		return p.model
 	}
-	return "default"
+	return "haiku"
 }
 
 func (p *claudeCLIProvider) Complete(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
-	args := []string{"-p", "--no-session-persistence", "--output-format", "text"}
-	if p.model != "" {
-		args = append(args, "--model", p.model)
+	model := p.model
+	if model == "" {
+		model = "haiku"
+	}
+	args := []string{
+		"-p",
+		"--no-session-persistence",
+		"--disable-slash-commands",
+		"--tools", "",
+		"--model", model,
+		"--output-format", "text",
 	}
 	if systemPrompt != "" {
 		args = append(args, "--append-system-prompt", systemPrompt)
