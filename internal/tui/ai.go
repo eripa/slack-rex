@@ -44,6 +44,49 @@ func (m *Model) aiMenuItems() []aiMenuItem {
 	}
 }
 
+func (m *Model) aiProviderDisplayName() string {
+	switch strings.ToLower(m.cfg.AIProvider) {
+	case "claude-cli", "claude":
+		return "Claude Code CLI"
+	case "ollama":
+		return "Ollama (local)"
+	case "anthropic":
+		return "Anthropic API"
+	case "openai":
+		return "OpenAI API"
+	case "gemini":
+		return "Gemini API"
+	case "off":
+		return "Off"
+	default:
+		return "Auto"
+	}
+}
+
+func (m *Model) cycleAIProviderCmd() tea.Cmd {
+	order := []string{"auto", "claude-cli", "ollama", "anthropic", "openai", "gemini", "off"}
+	cur := strings.ToLower(strings.TrimSpace(m.cfg.AIProvider))
+	if cur == "" {
+		cur = "auto"
+	}
+	next := order[0]
+	for i, v := range order {
+		if v == cur {
+			next = order[(i+1)%len(order)]
+			break
+		}
+	}
+	cfg := m.cfg
+	cfg.AIProvider = next
+	m.cfg = cfg
+	m.aiProviderLabel = ""
+	status := "AI Copilot provider: " + m.aiProviderDisplayName()
+	if m.client == nil {
+		return m.setStatus(status)
+	}
+	return m.saveSettingsCmd(cfg, status)
+}
+
 func (m *Model) openAIModal() {
 	m.openModal(modalAI, "Optional guidance for draft reply (e.g. 'say I will review after standup')…")
 	m.aiIdx = 0
@@ -237,6 +280,8 @@ func (m *Model) handleAIKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.aiInputFocused = true
 		m.modalInput.Focus()
 		return m, nil
+	case "p":
+		return m, m.cycleAIProviderCmd()
 	case "s":
 		return m, m.runAIActionCmd("summarize")
 	case "d":
@@ -268,6 +313,9 @@ func (m *Model) handleAIClick(idx int) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, nil
+	}
+	if idx == -11 {
+		return m, m.cycleAIProviderCmd()
 	}
 	if idx == -10 {
 		m.aiInputFocused = true
@@ -302,16 +350,16 @@ func (m *Model) renderAIModal() (string, []clickRect) {
 	var relHits []clickRect
 
 	header := m.styles.header.Render("✦ AI Copilot")
+	provBadge := m.styles.statusKey.Render("[p: " + m.aiProviderDisplayName() + "]")
 	if m.aiProviderLabel != "" {
-		header += "  " + m.styles.subtle.Render(m.aiProviderLabel)
-	} else {
-		prov := m.cfg.AIProvider
-		if prov == "" {
-			prov = "auto"
-		}
-		header += "  " + m.styles.subtle.Render("provider: "+prov+" (change in Settings)")
+		provBadge = m.styles.statusKey.Render("[" + m.aiProviderLabel + "]")
 	}
-	rows = append(rows, ansi.Truncate(header, w, "…"))
+	hGap := w - lipgloss.Width(header) - lipgloss.Width(provBadge)
+	if hGap < 2 {
+		hGap = 2
+	}
+	relHits = append(relHits, clickRect{x1: lipgloss.Width(header) + hGap, y1: 0, x2: w, y2: 1, idx: -11})
+	rows = append(rows, ansi.Truncate(header+strings.Repeat(" ", hGap)+provBadge, w, "…"))
 
 	if m.aiLoading {
 		actionTitle := "Working"
@@ -379,7 +427,7 @@ func (m *Model) renderAIModal() (string, []clickRect) {
 
 	// Menu view
 	rows = append(rows,
-		m.styles.subtle.Render("j/k navigate · s summarize · d draft · c catch-up · g guidance · Esc close"),
+		m.styles.subtle.Render("j/k nav · s summarize · d draft · c catch-up · p provider · g guidance · Esc close"),
 		m.styles.divider.Render(strings.Repeat("─", w)),
 	)
 

@@ -1007,6 +1007,12 @@ func TestAICopilotModalAndInsertToComposer(t *testing.T) {
 		t.Fatalf("expected AI Copilot menu options:\n%s", menuPlain)
 	}
 
+	// Press 'p' inside the AI Copilot modal to switch provider (auto -> claude-cli).
+	m.Update(tea.KeyPressMsg{Code: 'p', Text: "p"})
+	if m.cfg.AIProvider != "claude-cli" {
+		t.Fatalf("expected 'p' to switch AI provider to claude-cli, got %q", m.cfg.AIProvider)
+	}
+
 	// Simulate receiving an AI draft reply and inserting it into the composer with Enter.
 	m.aiSeq = 1
 	m.aiLoading = true

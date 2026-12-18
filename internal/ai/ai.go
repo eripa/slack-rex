@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -512,11 +513,29 @@ type claudeCLIProvider struct {
 }
 
 func detectClaudeCLI(modelOverride string) (*claudeCLIProvider, error) {
-	bin, err := exec.LookPath("claude")
-	if err != nil {
-		return nil, err
+	if bin, err := exec.LookPath("claude"); err == nil {
+		return &claudeCLIProvider{bin: bin, model: modelOverride}, nil
 	}
-	return &claudeCLIProvider{bin: bin, model: modelOverride}, nil
+	// Check common user/Homebrew install locations (macOS GUI apps like Rex have a minimal PATH).
+	var candidates []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".local", "bin", "claude"),
+			filepath.Join(home, ".claude", "local", "claude"),
+			filepath.Join(home, ".npm-global", "bin", "claude"),
+			filepath.Join(home, ".volta", "bin", "claude"),
+		)
+	}
+	candidates = append(candidates,
+		"/opt/homebrew/bin/claude",
+		"/usr/local/bin/claude",
+	)
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return &claudeCLIProvider{bin: c, model: modelOverride}, nil
+		}
+	}
+	return nil, errors.New("claude CLI not found in PATH or ~/.local/bin/claude")
 }
 
 func (p *claudeCLIProvider) Name() string { return "claude-cli" }
@@ -536,6 +555,8 @@ func (p *claudeCLIProvider) Complete(ctx context.Context, systemPrompt, userProm
 		args = append(args, "--append-system-prompt", systemPrompt)
 	}
 	cmd := exec.CommandContext(ctx, p.bin, args...)
+	// Run from temp dir so Claude CLI doesn't scan unrelated repo instructions/hooks.
+	cmd.Dir = os.TempDir()
 	cmd.Stdin = strings.NewReader(userPrompt)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
