@@ -1696,6 +1696,10 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 		} else if m.sidebarShown && !m.popoutMode {
 			m.setFocus(focusSidebar)
 		}
+	case "l", "right":
+		if m.focus == focusTimeline && m.threadOpen {
+			m.setFocus(focusThread)
+		}
 	case "t", "enter":
 		if m.focus == focusTimeline && m.activeChan != nil && *idx >= 0 && *idx < len(list) {
 			sel := list[*idx]

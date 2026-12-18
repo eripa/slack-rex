@@ -371,6 +371,16 @@ func TestPopoutChannelEscClosesThread(t *testing.T) {
 	m.threadTS = "1700000001.000100"
 	m.focus = focusThread
 
+	// h moves focus from thread -> timeline, and l moves focus back timeline -> thread.
+	m.Update(tea.KeyPressMsg{Code: 'h', Text: "h"})
+	if m.focus != focusTimeline {
+		t.Fatalf("expected h to move focus to timeline, got %v", m.focus)
+	}
+	m.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	if m.focus != focusThread {
+		t.Fatalf("expected l to move focus back to open thread, got %v", m.focus)
+	}
+
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	if m.threadOpen || m.threadTS != "" || m.focus != focusTimeline {
 		t.Fatalf("Esc failed to close thread in popped-out channel: open=%v ts=%q focus=%v", m.threadOpen, m.threadTS, m.focus)
