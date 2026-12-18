@@ -298,3 +298,55 @@ func TestListMessagesThroughIncludesTarget(t *testing.T) {
 		t.Fatalf("expected cap of 75, got %d", len(msgs))
 	}
 }
+
+func TestSmartSearchFiltersAndSemanticVectors(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "search.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertWorkspace(Workspace{TeamID: "T1", Name: "Acme", UserID: "U_ME"})
+	_ = st.UpsertUsers([]User{
+		{TeamID: "T1", ID: "U1", Name: "tyler", RealName: "Tyler Mann", DisplayName: "Tyler"},
+		{TeamID: "T1", ID: "U2", Name: "alice", RealName: "Alice Johnson", DisplayName: "Alice"},
+	})
+	_ = st.UpsertChannels([]Channel{
+		{TeamID: "T1", ID: "C1", Name: "engineering", Kind: "channel"},
+		{TeamID: "T1", ID: "C2", Name: "random", Kind: "channel"},
+	})
+	_ = st.UpsertMessage(Message{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", UserID: "U1", Text: "Running a headless browser inside our terminal tool works great"})
+	_ = st.UpsertMessage(Message{TeamID: "T1", ChannelID: "C2", TS: "1700002000.000100", ThreadTS: "1700001900.000100", UserID: "U2", Text: "Check out this browser screenshot", Files: []FileAttachment{{ID: "F1", Name: "screen.png"}}})
+
+	// Non-contiguous multi-word prefix query must match ("terminal browser" -> "headless browser ... terminal") AND hydrate ChannelName!
+	hits, err := st.SearchLocal("T1", "terminal brows", 10)
+	if err != nil || len(hits) != 1 || hits[0].ChannelName != "#engineering" {
+		t.Fatalf("expected 1 hydrated hit in #engineering, got %+v err=%v", hits, err)
+	}
+
+	// Structured filters: from:@alice has:file is:thread
+	fhits, err := st.SearchLocal("T1", "from:@alice has:file is:thread", 10)
+	if err != nil || len(fhits) != 1 || fhits[0].ChannelID != "C2" {
+		t.Fatalf("expected 1 filtered hit from Alice in C2, got %+v err=%v", fhits, err)
+	}
+
+	// Semantic vector storage + cosine search + stats
+	need, err := st.MessagesNeedingEmbeddings("T1", "nomic-embed-text", 10)
+	if err != nil || len(need) != 2 {
+		t.Fatalf("expected 2 messages needing embeddings, got %d err=%v", len(need), err)
+	}
+	if err := st.UpsertEmbeddings("nomic-embed-text", []MessageEmbedding{
+		{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", Vector: []float32{1, 0, 0}},
+		{TeamID: "T1", ChannelID: "C2", TS: "1700002000.000100", Vector: []float32{0, 1, 0}},
+	}); err != nil {
+		t.Fatalf("UpsertEmbeddings: %v", err)
+	}
+	indexed, total, _ := st.EmbeddingStats("T1", "nomic-embed-text")
+	if indexed != 2 || total != 2 {
+		t.Fatalf("expected EmbeddingStats 2/2, got %d/%d", indexed, total)
+	}
+	semHits, err := st.SearchSemantic("T1", []float32{0.95, 0.05, 0}, "nomic-embed-text", "headless cli web", 5)
+	if err != nil || len(semHits) != 1 || semHits[0].ChannelID != "C1" || semHits[0].MatchSource != "semantic" {
+		t.Fatalf("unexpected SearchSemantic results: %+v err=%v", semHits, err)
+	}
+}

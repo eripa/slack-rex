@@ -16,6 +16,7 @@ import (
 
 	"github.com/kvkenyon/slack-rex/internal/auth"
 	"github.com/kvkenyon/slack-rex/internal/config"
+	"github.com/kvkenyon/slack-rex/internal/embed"
 	"github.com/kvkenyon/slack-rex/internal/notify"
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/slack"
@@ -58,6 +59,9 @@ type Daemon struct {
 	presence      map[string]string // teamID+"/"+userID -> "active" | "away"
 	latestVersion string
 	updateURL     string
+	embedder      embed.Provider
+	embedCfgKey   string
+	embedNote     string
 	stopFn        context.CancelFunc
 }
 
@@ -117,6 +121,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Periodic GitHub release check (for live update notifications & optional auto-update).
 	if os.Getenv("SLACK_REX_NO_UPDATE_CHECK") == "" && !version.IsDev() {
 		go d.runUpdateChecker(runCtx)
+	}
+
+	// Background semantic search indexer (no-op unless Ollama, OPENAI_API_KEY, or GEMINI_API_KEY is available).
+	if os.Getenv("SLACK_REX_NO_EMBED") == "" {
+		go d.runEmbeddingIndexer(runCtx)
 	}
 
 	// Optional cloud snapshot sync (iCloud Drive, Google Drive, Dropbox, or custom folder).
@@ -811,6 +820,7 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		d.cfg = nextCfg
 		d.mu.Unlock()
+		d.resetEmbedderCache()
 		if err := config.Save(d.paths.ConfigPath, nextCfg); err != nil {
 			return nil, err
 		}
@@ -1132,14 +1142,18 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		if p.Remote {
-			rt, err := d.getRuntime(p.TeamID)
-			if err != nil {
-				return nil, err
-			}
-			return rt.client.SearchMessages(ctx, p.Query, p.Limit)
+		res, err := d.runSearch(ctx, p)
+		if err != nil {
+			return nil, err
 		}
-		return d.store.SearchLocal(p.TeamID, p.Query, p.Limit)
+		return res.Results, nil
+
+	case "search_v2":
+		var p rpc.SearchParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return d.runSearch(ctx, p)
 
 	case "upload":
 		var p rpc.UploadParams

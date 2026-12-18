@@ -144,8 +144,11 @@ type Message struct {
 	Blocks      []json.RawMessage `json:"blocks,omitempty"`
 	CreatedAt   int64             `json:"created_at"`
 	// Enriched on read:
-	AuthorName string `json:"author_name,omitempty"`
-	AvatarURL  string `json:"avatar_url,omitempty"`
+	AuthorName  string  `json:"author_name,omitempty"`
+	AvatarURL   string  `json:"avatar_url,omitempty"`
+	ChannelName string  `json:"channel_name,omitempty"`
+	SearchScore float64 `json:"search_score,omitempty"`
+	MatchSource string  `json:"match_source,omitempty"` // "lexical" | "semantic" | "hybrid" | "remote"
 }
 
 // Draft represents a staged (unsent) reply created by the user or an agent.
@@ -329,6 +332,17 @@ func (s *Store) migrate() error {
 			updated_at    INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (team_id, channel_id, thread_ts)
 		);`,
+		`CREATE TABLE IF NOT EXISTS message_embeddings (
+			team_id    TEXT NOT NULL,
+			channel_id TEXT NOT NULL,
+			ts         TEXT NOT NULL,
+			model      TEXT NOT NULL,
+			dims       INTEGER NOT NULL,
+			vector     BLOB NOT NULL,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (team_id, channel_id, ts)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_embeddings_team_model ON message_embeddings(team_id, model);`,
 		`CREATE TABLE IF NOT EXISTS emojis (
 			team_id   TEXT NOT NULL,
 			name      TEXT NOT NULL,
@@ -1080,43 +1094,6 @@ func (s *Store) ListThreadReplies(teamID, channelID, threadTS string, limit int)
 }
 
 // SearchLocal runs a fast local SQLite FTS5 query across cached messages.
-func (s *Store) SearchLocal(teamID, query string, limit int) ([]Message, error) {
-	if limit <= 0 {
-		limit = 30
-	}
-	// Escape quotes for safe FTS5 phrase/prefix matching.
-	safe := strings.ReplaceAll(strings.TrimSpace(query), `"`, `""`)
-	if safe == "" {
-		return nil, nil
-	}
-	ftsQuery := `"` + safe + `"`
-
-	sqlStr := `
-		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
-		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
-		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, ''),
-		       COALESCE(NULLIF(m.avatar_url, ''), u.avatar_url, '')
-		FROM messages_fts f
-		JOIN messages m ON m.team_id = f.team_id AND m.channel_id = f.channel_id AND m.ts = f.ts
-		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
-		WHERE messages_fts MATCH ?
-	`
-	args := []any{ftsQuery}
-	if teamID != "" {
-		sqlStr += ` AND m.team_id = ?`
-		args = append(args, teamID)
-	}
-	sqlStr += ` ORDER BY m.ts DESC LIMIT ?`
-	args = append(args, limit)
-
-	rows, err := s.db.Query(sqlStr, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanMessages(rows)
-}
-
 func scanMessages(rows *sql.Rows) ([]Message, error) {
 	var out []Message
 	for rows.Next() {

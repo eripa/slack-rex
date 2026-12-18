@@ -139,10 +139,23 @@ func (m *Model) settingsItems() []settingsItem {
 		mutedLabel = fmt.Sprintf("%d channels →", mutedCount)
 	}
 
+	embedLabel := "Auto (Ollama/OpenAI/Gemini)"
+	switch strings.ToLower(m.cfg.EmbedProvider) {
+	case "ollama":
+		embedLabel = "Ollama (local)"
+	case "openai":
+		embedLabel = "OpenAI API"
+	case "gemini":
+		embedLabel = "Gemini API"
+	case "off":
+		embedLabel = "Off"
+	}
+
 	items := []settingsItem{
 		{id: "copy_on_select", label: "Copy on mouse drag", value: onOff(m.cfg.CopyOnSelect), hint: "Drag text to copy via OSC 52 + clipboard"},
 		{id: "unreads_only", label: "Default sidebar view", value: sidebarMode, hint: "Applies now and on next launch"},
 		{id: "muted_channels", label: "Muted channels", value: mutedLabel, hint: "View and unmute hidden channels"},
+		{id: "embed_provider", label: "Semantic search", value: embedLabel, hint: "Embeddings backend for Hybrid & Semantic search"},
 		{id: "desktop_notify", label: "Desktop notifications", value: onOff(m.cfg.DesktopNotifications), hint: "Native macOS/Linux alerts for DMs, @mentions & threads"},
 		{id: "notify_dms", label: "Notify on DMs", value: onOff(m.cfg.NotifyDMs), hint: "Desktop & Rex alerts for direct messages"},
 		{id: "notify_mentions", label: "Notify on @mentions", value: onOff(m.cfg.NotifyMentions), hint: "Rex OSC 7501 pills for mentions"},
@@ -185,6 +198,22 @@ func (m *Model) activateSettingsItem(idx int) (tea.Model, tea.Cmd) {
 			mode = "Unreads Only"
 		}
 		return m, m.saveSettingsCmd(cfg, "Default sidebar view: "+mode)
+	case "embed_provider":
+		order := []string{"auto", "ollama", "openai", "gemini", "off"}
+		cur := strings.ToLower(cfg.EmbedProvider)
+		if cur == "" {
+			cur = "auto"
+		}
+		next := order[0]
+		for i, v := range order {
+			if v == cur {
+				next = order[(i+1)%len(order)]
+				break
+			}
+		}
+		cfg.EmbedProvider = next
+		m.cfg = cfg
+		return m, m.saveSettingsCmd(cfg, "Semantic search provider: "+next)
 	case "desktop_notify":
 		cfg.DesktopNotifications = !cfg.DesktopNotifications
 		m.cfg = cfg

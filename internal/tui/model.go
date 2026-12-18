@@ -135,10 +135,16 @@ type (
 		err      error
 	}
 	searchResultsMsg struct {
-		query   string
-		remote  bool
-		results []store.Message
-		err     error
+		seq              uint64
+		query            string
+		mode             string
+		remote           bool
+		results          []store.Message
+		semanticProvider string
+		indexedCount     int
+		totalCount       int
+		semanticNote     string
+		err              error
 	}
 	actionResultMsg struct {
 		status  string
@@ -313,18 +319,27 @@ type Model struct {
 	nextImageID     uint32
 	refreshedChans  map[string]bool
 
-	composer       textarea.Model
-	modalInput     textinput.Model
-	switcherIdx    int
-	searchRes      []store.Message
-	searchIdx      int
-	searchRem      bool
-	navBack        []navLocation
-	navForward     []navLocation
-	pendingJump    *searchJump // search hit to select once its channel/thread loads
-	emojiCatalog   []EmojiEntry
-	emojiIdx       int
-	emojiForInsert bool // true: insert into composer; false: react to selected message
+	composer               textarea.Model
+	modalInput             textinput.Model
+	switcherIdx            int
+	searchRes              []store.Message
+	searchIdx              int
+	searchScroll           int
+	searchMode             string // "hybrid" | "local" | "semantic" | "remote"
+	searchRem              bool
+	searchSeq              uint64
+	searchLoading          bool
+	searchLastQuery        string
+	searchSemanticProvider string
+	searchIndexedCount     int
+	searchTotalCount       int
+	searchSemanticNote     string
+	navBack                []navLocation
+	navForward             []navLocation
+	pendingJump            *searchJump // search hit to select once its channel/thread loads
+	emojiCatalog           []EmojiEntry
+	emojiIdx               int
+	emojiForInsert         bool // true: insert into composer; false: react to selected message
 
 	statusLine         string
 	statusSeq          uint64
@@ -1252,13 +1267,34 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(tCmds...)
 
+	case searchDebounceMsg:
+		if m.modal == modalSearch && msg.seq == m.searchSeq {
+			q := strings.TrimSpace(m.modalInput.Value())
+			if q != "" {
+				return m, m.runSearchCmd(q, m.activeSearchMode(), msg.seq)
+			}
+		}
+		return m, nil
+
 	case searchResultsMsg:
+		if msg.seq != 0 && msg.seq != m.searchSeq {
+			return m, nil
+		}
+		m.searchLoading = false
 		if msg.err != nil {
 			m.errLine = msg.err.Error()
 			return m, nil
 		}
-		m.searchRes = msg.results
-		m.searchIdx = 0
+		m.searchSemanticProvider = msg.semanticProvider
+		m.searchIndexedCount = msg.indexedCount
+		m.searchTotalCount = msg.totalCount
+		m.searchSemanticNote = msg.semanticNote
+		if msg.query != "" {
+			m.searchRes = msg.results
+			m.searchIdx = 0
+			m.searchScroll = 0
+			m.searchLastQuery = msg.query
+		}
 		return m, nil
 
 	case actionResultMsg:
@@ -1454,6 +1490,17 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	if mouse.Button == tea.MouseWheelDown {
 		delta = 1
 	} else if mouse.Button != tea.MouseWheelUp {
+		return m, nil
+	}
+	if m.modal == modalSearch {
+		next := m.searchIdx + delta
+		if next < 0 {
+			next = 0
+		}
+		if len(m.searchRes) > 0 && next >= len(m.searchRes) {
+			next = len(m.searchRes) - 1
+		}
+		m.searchIdx = next
 		return m, nil
 	}
 	if m.modal == modalReact {
@@ -1761,8 +1808,8 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 
 	case modalSearch:
 		for _, r := range m.modalItemHits {
-			if r.contains(x, y) && r.idx >= 0 && r.idx < len(m.searchRes) {
-				return m, m.jumpToSearchHit(m.searchRes[r.idx])
+			if r.contains(x, y) {
+				return m.handleSearchClick(r.idx)
 			}
 		}
 	}
@@ -2048,10 +2095,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.sidebarFilter.Focus()
 			return m, nil
 		}
-		m.searchRes = nil
-		m.searchRem = false
-		m.openModal(modalSearch, "Search local cache (Ctrl+R toggles remote Slack search)…")
-		return m, nil
+		return m, m.openSearchModal()
 	case "F":
 		if m.sidebarShown && !m.popoutMode {
 			m.setFocus(focusSidebar)
@@ -2633,40 +2677,7 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 
 	case modalSearch:
-		switch key {
-		case "ctrl+r":
-			m.searchRem = !m.searchRem
-			return m, nil
-		case "down", "ctrl+j":
-			if m.searchIdx < len(m.searchRes)-1 {
-				m.searchIdx++
-			}
-			return m, nil
-		case "up", "ctrl+k":
-			if m.searchIdx > 0 {
-				m.searchIdx--
-			}
-			return m, nil
-		case "enter":
-			if len(m.searchRes) > 0 && m.searchIdx < len(m.searchRes) && strings.TrimSpace(m.modalInput.Value()) != "" {
-				return m, m.jumpToSearchHit(m.searchRes[m.searchIdx])
-			}
-			q := strings.TrimSpace(m.modalInput.Value())
-			if q == "" {
-				return m, nil
-			}
-			remote := m.searchRem
-			team := m.activeTeam
-			return m, func() tea.Msg {
-				var res []store.Message
-				err := m.client.Call(m.ctx, "search", rpc.SearchParams{TeamID: team, Query: q, Limit: 25, Remote: remote}, &res)
-				return searchResultsMsg{query: q, remote: remote, results: res, err: err}
-			}
-		}
-		var cmd tea.Cmd
-		m.modalInput, cmd = m.modalInput.Update(msg)
-		m.searchRes = nil
-		return m, cmd
+		return m.handleSearchKey(msg)
 
 	case modalReact:
 		cols := m.emojiGridCols()
@@ -3916,34 +3927,7 @@ func (m *Model) renderModal() string {
 		content = strings.Join(lines, "\n")
 
 	case modalSearch:
-		mode := "Local FTS5"
-		if m.searchRem {
-			mode = "Slack Remote API"
-		}
-		lines := []string{
-			m.styles.header.Render("Search [" + mode + "] (Ctrl+R switches mode)"),
-			m.modalInput.View(),
-			"",
-		}
-		for i, hit := range m.searchRes {
-			row := fmt.Sprintf("[%s] %s: %s", hit.ChannelID, hit.AuthorName, ReplaceEmojis(strings.Join(strings.Fields(hit.Text), " ")))
-			maxRowW := m.width - 16
-			if maxRowW < 16 {
-				maxRowW = 16
-			}
-			row = ansi.Truncate(row, maxRowW, "…")
-			rowY := len(lines)
-			relHits = append(relHits, clickRect{x1: 0, y1: rowY, x2: len(row) + 4, y2: rowY + 1, idx: i})
-			if i == m.searchIdx {
-				lines = append(lines, m.styles.itemSelected.Render(row))
-			} else {
-				lines = append(lines, row)
-			}
-		}
-		if len(m.searchRes) == 0 {
-			lines = append(lines, m.styles.subtle.Render("Type query and press Enter to search"))
-		}
-		content = strings.Join(lines, "\n")
+		content, relHits = m.renderSearchModal()
 
 	case modalReact:
 		title := "😀 React with Emoji"

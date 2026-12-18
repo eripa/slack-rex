@@ -22,6 +22,8 @@ type Config struct {
 	UnreadsOnly          bool     `json:"unreads_only"`
 	CloudSyncDir         string   `json:"cloud_sync_dir,omitempty"`
 	CloudSyncIntervalM   int      `json:"cloud_sync_interval_m,omitempty"`
+	EmbedProvider        string   `json:"embed_provider,omitempty"` // "auto" | "ollama" | "openai" | "gemini" | "off"
+	EmbedModel           string   `json:"embed_model,omitempty"`
 }
 
 // DetectICloudDir returns the default iCloud Drive sync folder for slack-rex on macOS, if iCloud Drive is present.
@@ -69,6 +71,7 @@ func DefaultConfig() Config {
 		CopyOnSelect:         true,
 		UnreadsOnly:          true,
 		CloudSyncIntervalM:   15,
+		EmbedProvider:        "auto",
 	}
 }
 

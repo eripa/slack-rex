@@ -940,3 +940,49 @@ func TestComposerAutocompleteAndWireExpansion(t *testing.T) {
 		t.Fatalf("expected first Esc to dismiss autocomplete while staying in composer, active=%v focus=%v", m.acActive, m.focus)
 	}
 }
+
+func TestTelescopeSplitSearchModal(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.client = nil
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	ch := store.Channel{TeamID: "T1", ID: "C0AUK2YHZUG", DisplayName: "#ai-tools", Kind: "channel"}
+	m.channels = []store.Channel{ch}
+	m.channelByID = map[string]store.Channel{"C0AUK2YHZUG": ch}
+	m.activeChan = &ch
+
+	m.modal = modalSearch
+	m.searchMode = "hybrid"
+	m.searchSemanticProvider = "ollama · nomic-embed-text"
+	m.searchIndexedCount = 120
+	m.searchTotalCount = 120
+	m.modalInput.SetValue("terminal browser")
+	m.searchRes = []store.Message{
+		{
+			TeamID: "T1", ChannelID: "C0AUK2YHZUG", ChannelName: "#ai-tools",
+			TS: "1700001000.000100", AuthorName: "Tyler Mann",
+			Text:        "`terminal-browser` is a fun one too with split panes",
+			MatchSource: "hybrid",
+		},
+	}
+
+	plain := ansi.Strip(m.View().Content)
+	if strings.Contains(plain, "C0AUK2YHZUG") {
+		t.Fatalf("search pane must show resolved #ai-tools name, not raw channel ID:\n%s", plain)
+	}
+	if !strings.Contains(plain, "#ai-tools") || !strings.Contains(plain, "Hybrid") || !strings.Contains(plain, "Semantic") || !strings.Contains(plain, "Tyler Mann") {
+		t.Fatalf("expected Telescope search pane with channel name, mode tabs, and preview:\n%s", plain)
+	}
+	if !strings.Contains(plain, "│") {
+		t.Fatalf("expected 2-column split separator in Telescope search pane:\n%s", plain)
+	}
+
+	// Tab cycles search mode: hybrid -> local -> semantic -> remote.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.activeSearchMode() != "local" {
+		t.Fatalf("expected Tab to switch to local mode, got %q", m.activeSearchMode())
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.activeSearchMode() != "semantic" {
+		t.Fatalf("expected second Tab to switch to semantic mode, got %q", m.activeSearchMode())
+	}
+}
