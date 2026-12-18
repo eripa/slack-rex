@@ -388,13 +388,17 @@ func NewModel(opts Options) *Model {
 	return m
 }
 
-// Close cleans up subscriptions and Rex OSC 7501/7577 records (called after tea.Program exits).
+// Close cleans up subscriptions and optional Rex OSC 7501/7577 records (called after tea.Program exits).
 func (m *Model) Close() {
 	m.cancel()
-	cleanup := rex.NewStatusTracker(os.Stdout)
-	cleanup.ClearAll()
-	rex.EmitResumeClear(os.Stdout)
-	fmt.Fprint(os.Stdout, rex.DeleteAllKittyImages())
+	if rex.InRex() {
+		cleanup := rex.NewStatusTracker(os.Stdout)
+		cleanup.ClearAll()
+		rex.EmitResumeClear(os.Stdout)
+	}
+	if rex.SupportsKittyPlaceholders() {
+		fmt.Fprint(os.Stdout, rex.DeleteAllKittyImages())
+	}
 }
 
 func (m *Model) Init() tea.Cmd {
@@ -414,6 +418,9 @@ func (m *Model) flushESCCmd() tea.Cmd {
 }
 
 func (m *Model) programResume() *tea.ProgramResume {
+	if !rex.InRex() {
+		return nil
+	}
 	bin, err := os.Executable()
 	if err != nil {
 		bin = "slack-rex"
@@ -738,6 +745,9 @@ func (m *Model) unreadChannelCount() int {
 }
 
 func (m *Model) syncOSCStatus() {
+	if !rex.InRex() {
+		return
+	}
 	if m.popoutMode && m.activeChan != nil {
 		var scoped []store.InboxItem
 		for _, it := range m.inbox {
@@ -1753,10 +1763,13 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			label := m.activeChan.DisplayName
 			if err := rex.PopOutTab(label, m.activeChan.TeamID, m.activeChan.ID, tts); err != nil {
-				m.errLine = err.Error()
-			} else {
-				m.statusLine = "Popped out " + m.activeChan.DisplayName + " to a Rex tab"
+				return m, m.setError(err.Error())
 			}
+			host := rex.TerminalHost()
+			if host == "" {
+				host = "terminal"
+			}
+			return m, m.setStatus("Popped out " + m.activeChan.DisplayName + " to a " + host + " tab")
 		}
 		return m, nil
 	case "f":
@@ -1767,10 +1780,13 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			label := m.activeChan.DisplayName
 			if err := rex.PopOutFloat(label, m.activeChan.TeamID, m.activeChan.ID, tts); err != nil {
-				m.errLine = err.Error()
-			} else {
-				m.statusLine = "Popped out " + m.activeChan.DisplayName + " as a floating Rex pane"
+				return m, m.setError(err.Error())
 			}
+			host := rex.TerminalHost()
+			if host == "" {
+				host = "terminal"
+			}
+			return m, m.setStatus("Popped out " + m.activeChan.DisplayName + " as a floating " + host + " pane")
 		}
 		return m, nil
 	}
@@ -2910,7 +2926,7 @@ func (m *Model) queuePickerCustomEmojisCmd() tea.Cmd {
 }
 
 func (m *Model) queueCustomEmojisCmd(teamID string, names []string) tea.Cmd {
-	if len(names) == 0 {
+	if len(names) == 0 || !rex.SupportsKittyPlaceholders() {
 		return nil
 	}
 	var cmds []tea.Cmd
@@ -3637,13 +3653,13 @@ func (m *Model) renderModal() string {
 			"  Alt+E / Ctrl+O Visual emoji picker while composing (inserts emoji)",
 			"  e / d          Edit or delete selected message",
 			"  y / Y          Yank (copy) message text (`y`) or link/quote (`Y`); or drag mouse to copy",
-			"  o              Open link, Huddle, or attachment via `rex open`",
-			"  v              Fullscreen Kitty image preview (images also render inline!)",
-			"  Ctrl+V / V     Paste screenshot directly from macOS clipboard",
+			"  o              Open link, Huddle, or attachment (OS opener / rex open)",
+			"  v              Fullscreen image preview (Kitty Graphics or half-blocks fallback)",
+			"  Ctrl+V / V     Paste screenshot directly from clipboard (macOS / Linux)",
 			"  A / drag-drop  Drop screenshot or file anywhere on pane to upload",
-			"  m              Mark channel read (clears OSC 7501 badge)",
+			"  m              Mark channel read",
 			"  M              Mute / unmute channel (syncs to Slack & hides from Unreads)",
-			"  p / f          Pop out to Rex Tab (`p`) or Floating Pane (`f`)",
+			"  p / f          Pop out to Tab (`p`) or Floating Pane (`f`) [Rex/tmux/Zellij/Kitty]",
 			"  b / B          Navigate Back (`b` / Alt+←) or Forward (`B` / Alt+→)",
 			"  , / S          Open Settings screen (notifications, auto-update, cloud sync, copy-on-select)",
 			"  [              Toggle sidebar    |   w   Cycle workspace",

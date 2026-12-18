@@ -17,6 +17,43 @@ func InRex() bool {
 	return os.Getenv("REX_BLOCK") != ""
 }
 
+// SupportsKittyPlaceholders reports whether the current terminal supports Kitty Graphics
+// Unicode virtual placements (U+10EEEE), avoiding tofu glyphs on terminals like Terminal.app
+// or Alacritty. Inline images & avatars still render everywhere via Bubble Tea v2's half-block fallback.
+func SupportsKittyPlaceholders() bool {
+	if v := os.Getenv("SLACK_REX_KITTY_EMOJIS"); v != "" {
+		return v == "1" || strings.EqualFold(v, "true")
+	}
+	if InRex() || os.Getenv("KITTY_WINDOW_ID") != "" || os.Getenv("GHOSTTY_RESOURCES_DIR") != "" {
+		return true
+	}
+	tp := strings.ToLower(os.Getenv("TERM_PROGRAM"))
+	if tp == "ghostty" || tp == "wezterm" || tp == "kitty" {
+		return true
+	}
+	term := strings.ToLower(os.Getenv("TERM"))
+	return strings.Contains(term, "kitty") || strings.Contains(term, "ghostty")
+}
+
+// TerminalHost returns a human-readable name for the detected multiplexer/terminal host
+// used for pop-out tabs & floating panes ("Rex", "tmux", "Zellij", "Kitty", "WezTerm", or "").
+func TerminalHost() string {
+	switch {
+	case InRex():
+		return "Rex"
+	case os.Getenv("TMUX") != "":
+		return "tmux"
+	case os.Getenv("ZELLIJ") != "":
+		return "Zellij"
+	case os.Getenv("KITTY_WINDOW_ID") != "":
+		return "Kitty"
+	case os.Getenv("WEZTERM_PANE") != "":
+		return "WezTerm"
+	default:
+		return ""
+	}
+}
+
 // Open opens a URL or file on the user's Rex client machine using `rex open`,
 // falling back to macOS `open` / Linux `xdg-open` when outside Rex or when
 // Rex Remote Control is disabled.
@@ -47,64 +84,121 @@ func Open(target string) error {
 	return nil
 }
 
-// PopOutTab opens a dedicated Rex tab running `slack-rex tui` focused on one channel/thread.
-func PopOutTab(label, teamID, channelID, threadTS string) error {
+func buildPopOutArgv(teamID, channelID, threadTS string) []string {
 	bin, err := os.Executable()
 	if err != nil {
 		bin = "slack-rex"
 	}
-	args := []string{"window", "new", label, "--", bin, "tui", "--channel", channelID}
+	argv := []string{bin, "tui", "--channel", channelID}
 	if teamID != "" {
-		args = append(args, "--team", teamID)
+		argv = append(argv, "--team", teamID)
 	}
 	if threadTS != "" {
-		args = append(args, "--thread", threadTS)
+		argv = append(argv, "--thread", threadTS)
 	}
-	cmd := exec.Command("rex", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("rex window new: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return argv
 }
 
-// PopOutFloat opens a Rex floating layer running `slack-rex tui` focused on one channel/thread.
+// PopOutTab opens a dedicated tab/window running `slack-rex tui` focused on one channel/thread.
+// Works natively in Rex, tmux, Zellij, Kitty, and WezTerm.
+func PopOutTab(label, teamID, channelID, threadTS string) error {
+	tuiCmd := buildPopOutArgv(teamID, channelID, threadTS)
+	switch TerminalHost() {
+	case "Rex":
+		args := append([]string{"window", "new", label, "--"}, tuiCmd...)
+		cmd := exec.Command("rex", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("rex window new: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	case "tmux":
+		args := append([]string{"new-window", "-n", label, "--"}, tuiCmd...)
+		cmd := exec.Command("tmux", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("tmux new-window: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	case "Zellij":
+		args := append([]string{"run", "--name", label, "--"}, tuiCmd...)
+		cmd := exec.Command("zellij", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("zellij run: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	case "Kitty":
+		args := append([]string{"@", "launch", "--type=tab", "--tab-title", label}, tuiCmd...)
+		cmd := exec.Command("kitty", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("kitty launch tab: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	case "WezTerm":
+		args := append([]string{"cli", "spawn", "--"}, tuiCmd...)
+		cmd := exec.Command("wezterm", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("wezterm spawn: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	default:
+		return fmt.Errorf("pop-out tabs require Rex, tmux, Zellij, Kitty, or WezTerm (or run `slack-rex tui --channel %s` in another window)", channelID)
+	}
+}
+
+// PopOutFloat opens a floating pane/popup running `slack-rex tui` focused on one channel/thread.
+// Works natively in Rex, tmux (display-popup), Zellij (--floating), and Kitty (overlay).
 func PopOutFloat(label, teamID, channelID, threadTS string) error {
-	bin, err := os.Executable()
-	if err != nil {
-		bin = "slack-rex"
-	}
-	tuiCmd := []string{bin, "tui", "--channel", channelID}
-	if teamID != "" {
-		tuiCmd = append(tuiCmd, "--team", teamID)
-	}
-	if threadTS != "" {
-		tuiCmd = append(tuiCmd, "--thread", threadTS)
-	}
-	payload := map[string]any{
-		"bounds": []float64{0.15, 0.1, 0.7, 0.8},
-		"focus":  true,
-		"layout": map[string]any{
-			"block": map[string]any{
-				"flavor": "com.superlogical.terminal.shell",
-				"label":  label,
-				"options": map[string]any{
-					"command": tuiCmd,
-					"shell":   "none",
+	tuiCmd := buildPopOutArgv(teamID, channelID, threadTS)
+	switch TerminalHost() {
+	case "Rex":
+		payload := map[string]any{
+			"bounds": []float64{0.15, 0.1, 0.7, 0.8},
+			"focus":  true,
+			"layout": map[string]any{
+				"block": map[string]any{
+					"flavor": "com.superlogical.terminal.shell",
+					"label":  label,
+					"options": map[string]any{
+						"command": tuiCmd,
+						"shell":   "none",
+					},
 				},
 			},
-		},
+		}
+		raw, _ := json.Marshal(payload)
+		args := []string{"api", "call"}
+		if blk := os.Getenv("REX_BLOCK"); blk != "" {
+			args = append(args, "-s", blk)
+		}
+		args = append(args, "session.new_layer", string(raw))
+		cmd := exec.Command("rex", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("rex session.new_layer: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	case "tmux":
+		args := append([]string{"display-popup", "-E", "-w", "76%", "-h", "84%", "-T", label, "--"}, tuiCmd...)
+		cmd := exec.Command("tmux", args...)
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("tmux display-popup: %w", err)
+		}
+		return nil
+	case "Zellij":
+		args := append([]string{"run", "--floating", "--name", label, "--"}, tuiCmd...)
+		cmd := exec.Command("zellij", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("zellij floating pane: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	case "Kitty":
+		args := append([]string{"@", "launch", "--type=overlay", "--title", label}, tuiCmd...)
+		cmd := exec.Command("kitty", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("kitty overlay: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	default:
+		return fmt.Errorf("floating pop-outs require Rex, tmux, Zellij, or Kitty (or run `slack-rex tui --channel %s` in another window)", channelID)
 	}
-	raw, _ := json.Marshal(payload)
-	args := []string{"api", "call"}
-	if blk := os.Getenv("REX_BLOCK"); blk != "" {
-		args = append(args, "-s", blk)
-	}
-	args = append(args, "session.new_layer", string(raw))
-	cmd := exec.Command("rex", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("rex session.new_layer: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }
 
 // EncodeKittyPNG encodes raw PNG bytes into a direct Kitty Graphics Protocol escape sequence

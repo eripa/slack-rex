@@ -73,3 +73,31 @@ func TestEncodeResumeMAC(t *testing.T) {
 		t.Fatalf("MAC mismatch: got %s want %x", gotMAC, want)
 	}
 }
+
+func TestTerminalDetectionAndKittyPlaceholders(t *testing.T) {
+	// Clear terminal env vars so test is deterministic in any runner environment.
+	for _, k := range []string{"REX_BLOCK", "TMUX", "ZELLIJ", "KITTY_WINDOW_ID", "WEZTERM_PANE", "GHOSTTY_RESOURCES_DIR", "TERM_PROGRAM", "TERM", "SLACK_REX_KITTY_EMOJIS"} {
+		t.Setenv(k, "")
+	}
+	if got := TerminalHost(); got != "" {
+		t.Fatalf("plain terminal host = %q, want empty", got)
+	}
+	if SupportsKittyPlaceholders() {
+		t.Fatalf("plain terminal should NOT claim Kitty placeholder support")
+	}
+
+	t.Setenv("TMUX", "/tmp/tmux-501/default,123,0")
+	if got := TerminalHost(); got != "tmux" {
+		t.Fatalf("tmux host = %q, want tmux", got)
+	}
+	t.Setenv("TMUX", "")
+
+	t.Setenv("TERM_PROGRAM", "ghostty")
+	if !SupportsKittyPlaceholders() {
+		t.Fatalf("Ghostty should support Kitty placeholders")
+	}
+	t.Setenv("SLACK_REX_KITTY_EMOJIS", "0")
+	if SupportsKittyPlaceholders() {
+		t.Fatalf("SLACK_REX_KITTY_EMOJIS=0 must disable Kitty placeholders")
+	}
+}
