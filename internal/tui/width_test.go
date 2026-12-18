@@ -987,65 +987,80 @@ func TestTelescopeSplitSearchModal(t *testing.T) {
 	}
 }
 
-func TestNativeBackgroundAICommands(t *testing.T) {
+func TestAgentHandoffAndLiveDraftBack(t *testing.T) {
+	// 1. Composer autocomplete no longer hijacks @ai — @ only completes Slack users/broadcasts.
+	if trig, _, _, ok := detectAutocompleteTrigger("@ai summarize"); ok && trig == 'A' {
+		t.Fatalf("expected @ai composer hack to be completely removed")
+	}
+
+	// 2. Handoff brief includes selected message marker, links, exact draft command, and user voice samples.
+	ch := store.Channel{TeamID: "T1", TeamName: "Acme", ID: "C1", DisplayName: "#engineering", Kind: "channel"}
+	msgs := []store.Message{
+		{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", UserID: "U1", AuthorName: "Kevin", Text: "yeah looks good, merging now"},
+		{TeamID: "T1", ChannelID: "C1", TS: "1700001005.000200", UserID: "U2", AuthorName: "Alice", Text: "Can you check https://github.com/acme/repo/pull/42 before deploy?"},
+	}
+	brief := buildAgentHandoffBrief(handoffInput{
+		SlackBin: "/usr/local/bin/slack-rex",
+		Channel:  ch,
+		IsThread: true,
+		ThreadTS: "1700001000.000100",
+		SelTS:    "1700001005.000200",
+		SelfID:   "U1",
+		SelfName: "Kevin",
+		Messages: msgs,
+	})
+	for _, want := range []string{
+		"# Slack Handoff — #engineering (Thread)",
+		"/usr/local/bin/slack-rex draft --team T1 --thread 1700001000.000100 C1",
+		"https://github.com/acme/repo/pull/42",
+		"<<< SELECTED MESSAGE",
+		"yeah looks good, merging now",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Fatalf("expected handoff brief to contain %q, got:\n%s", want, brief)
+		}
+	}
+
+	// 3. Agent CLI argv shapes per agent.
+	if got := buildAgentArgv("claude", "/bin/claude", "hi"); len(got) != 2 || got[0] != "/bin/claude" || got[1] != "hi" {
+		t.Fatalf("unexpected claude argv: %+v", got)
+	}
+	if got := buildAgentArgv("agy", "/bin/agy", "hi"); len(got) != 3 || got[1] != "-i" || got[2] != "hi" {
+		t.Fatalf("unexpected agy argv: %+v", got)
+	}
+	if got := buildAgentArgv("opencode", "/bin/opencode", "hi"); len(got) != 3 || got[1] != "--prompt" {
+		t.Fatalf("unexpected opencode argv: %+v", got)
+	}
+
+	// 4. Live draft-back: when an agent stages a draft via `slack-rex draft`, bootstrapMsg
+	// auto-populates an empty composer on the active channel without clobbering active typing.
 	m := NewModel(Options{SocketPath: "test"})
 	m.client = nil
 	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
-	ch := store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#engineering", Kind: "channel"}
 	m.channels = []store.Channel{ch}
 	m.channelByID = map[string]store.Channel{"C1": ch}
 	m.activeChan = &ch
-	m.messages = []store.Message{{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", AuthorName: "Alice", Text: "Ready to ship?"}}
+	m.messages = msgs
 
-	// 1. Ctrl+A opens ZERO blocking modal — focuses composer with "@ai " and inline autocomplete!
-	m.Update(tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl})
-	if m.modal != modalNone || m.focus != focusComposer || m.composer.Value() != "@ai " {
-		t.Fatalf("expected Ctrl+A to focus composer with '@ai ' (no modal), got modal=%v focus=%v val=%q", m.modal, m.focus, m.composer.Value())
-	}
-	if !m.acActive || m.acTrigger != 'A' || len(m.acItems) < 3 {
-		t.Fatalf("expected inline @ai autocomplete dropdown, active=%v trigger=%q items=%d", m.acActive, m.acTrigger, len(m.acItems))
-	}
-
-	// 2. Submitting "@ai summarize" runs completely in background (clears composer, no modal, increments aiActiveJobs).
-	m.composer.SetValue("@ai summarize")
-	m.clearComposerAutocomplete()
-	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	if cmd == nil || m.modal != modalNone || m.aiActiveJobs != 1 || m.composer.Value() != "" {
-		t.Fatalf("expected non-blocking background AI launch, modal=%v jobs=%d val=%q", m.modal, m.aiActiveJobs, m.composer.Value())
-	}
-	if !strings.Contains(m.footerText(), "summarizing #engineering") {
-		t.Fatalf("expected background status in footer, got %q", m.footerText())
-	}
-
-	// 3. When summarize finishes, it injects an inline "only visible to you" ephemeral message into the timeline!
-	m.Update(aiJobResultMsg{
-		action: "summarize", teamID: "T1", channelID: "C1", channelName: "#engineering",
-		provider: "claude-cli · haiku", text: "• Alice asked if we are ready to ship.",
+	m.Update(bootstrapMsg{
+		channels: []store.Channel{ch},
+		drafts: []store.Draft{
+			{TeamID: "T1", ChannelID: "C1", ThreadTS: "", Text: "Checked PR #42 — LGTM, good to deploy!", Source: "agent"},
+		},
 	})
-	if m.aiActiveJobs != 0 {
-		t.Fatalf("expected aiActiveJobs back to 0, got %d", m.aiActiveJobs)
-	}
-	plain := ansi.Strip(m.renderTimelinePane(0, 90, 30))
-	if !strings.Contains(plain, "only visible to you") || !strings.Contains(plain, "ready to ship") {
-		t.Fatalf("expected inline ephemeral AI summary in timeline:\n%s", plain)
-	}
-	// Pressing 'x' dismisses the ephemeral AI note cleanly.
-	m.setFocus(focusTimeline)
-	m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
-	if len(m.aiEphemeral["T1/C1/"]) != 0 {
-		t.Fatalf("expected 'x' to dismiss ephemeral AI note")
+	if got := m.composer.Value(); got != "Checked PR #42 — LGTM, good to deploy!" {
+		t.Fatalf("expected live agent draft to populate empty composer, got %q", got)
 	}
 
-	// 4. When @ai draft finishes, it stages the draft and populates the empty composer automatically!
-	m.aiActiveJobs = 1
-	m.Update(aiJobResultMsg{
-		action: "draft", teamID: "T1", channelID: "C1", channelName: "#engineering",
-		provider: "claude-cli · haiku", text: "Yep, shipping right after standup!",
+	// If user is typing something else, a subsequent draft update must NOT clobber their composer.
+	m.composer.SetValue("wait hold on")
+	m.Update(bootstrapMsg{
+		channels: []store.Channel{ch},
+		drafts: []store.Draft{
+			{TeamID: "T1", ChannelID: "C1", ThreadTS: "", Text: "Updated agent draft", Source: "agent"},
+		},
 	})
-	if got := m.composer.Value(); got != "Yep, shipping right after standup!" {
-		t.Fatalf("expected background @ai draft to populate composer, got %q", got)
-	}
-	if _, ok := m.draftsByKey["T1/C1/"]; !ok {
-		t.Fatalf("expected draft recorded in draftsByKey")
+	if got := m.composer.Value(); got != "wait hold on" {
+		t.Fatalf("expected non-empty composer not to be clobbered, got %q", got)
 	}
 }

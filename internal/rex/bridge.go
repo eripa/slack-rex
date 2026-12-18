@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -198,6 +199,107 @@ func PopOutFloat(label, teamID, channelID, threadTS string) error {
 		return nil
 	default:
 		return fmt.Errorf("floating pop-outs require Rex, tmux, Zellij, or Kitty (or run `slack-rex tui --channel %s` in another window)", channelID)
+	}
+}
+
+func findRexBin() string {
+	if p, err := exec.LookPath("rex"); err == nil && p != "" {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	for _, c := range []string{
+		filepath.Join(home, "Library", "Application Support", "com.superlogical.rex", "RexServer", "Versions", "Current", "Rex Server.app", "Contents", "MacOS", "rex"),
+		"/opt/homebrew/bin/rex",
+		"/usr/local/bin/rex",
+	} {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
+		}
+	}
+	return "rex"
+}
+
+// SplitCommand opens a side-by-side split pane running argv in the detected multiplexer
+// (Rex, tmux, Zellij, Kitty, or WezTerm). Returns (false, nil) on standalone terminals so
+// callers can fall back to an inline subshell (e.g., tea.ExecProcess).
+func SplitCommand(label, cwd string, argv []string) (bool, error) {
+	if len(argv) == 0 {
+		return false, fmt.Errorf("split command requires an executable")
+	}
+	switch TerminalHost() {
+	case "Rex":
+		args := []string{"split", "--split=right", "--ratio=45", "--focus"}
+		if blk := os.Getenv("REX_BLOCK"); blk != "" {
+			args = append(args, "-b", blk)
+		}
+		if label != "" {
+			args = append(args, "--label", label)
+		}
+		if cwd != "" {
+			args = append(args, "--cwd", cwd)
+		}
+		args = append(args, "--")
+		args = append(args, argv...)
+		cmd := exec.Command(findRexBin(), args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return false, fmt.Errorf("rex split: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return true, nil
+	case "tmux":
+		args := []string{"split-window", "-h"}
+		if cwd != "" {
+			args = append(args, "-c", cwd)
+		}
+		args = append(args, "--")
+		args = append(args, argv...)
+		cmd := exec.Command("tmux", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return false, fmt.Errorf("tmux split-window: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return true, nil
+	case "Zellij":
+		args := []string{"run", "--direction", "right"}
+		if label != "" {
+			args = append(args, "--name", label)
+		}
+		if cwd != "" {
+			args = append(args, "--cwd", cwd)
+		}
+		args = append(args, "--")
+		args = append(args, argv...)
+		cmd := exec.Command("zellij", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return false, fmt.Errorf("zellij run: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return true, nil
+	case "Kitty":
+		args := []string{"@", "launch", "--type=window"}
+		if label != "" {
+			args = append(args, "--title", label)
+		}
+		if cwd != "" {
+			args = append(args, "--cwd", cwd)
+		}
+		args = append(args, argv...)
+		cmd := exec.Command("kitty", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return false, fmt.Errorf("kitty launch: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return true, nil
+	case "WezTerm":
+		args := []string{"cli", "split-pane", "--right"}
+		if cwd != "" {
+			args = append(args, "--cwd", cwd)
+		}
+		args = append(args, "--")
+		args = append(args, argv...)
+		cmd := exec.Command("wezterm", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return false, fmt.Errorf("wezterm split-pane: %w (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return true, nil
+	default:
+		return false, nil
 	}
 }
 

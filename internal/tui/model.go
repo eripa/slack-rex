@@ -337,9 +337,6 @@ type Model struct {
 	searchIndexedCount     int
 	searchTotalCount       int
 	searchSemanticNote     string
-	aiActiveJobs           int
-	aiRunningLabel         string
-	aiEphemeral            map[string][]store.Message
 	navBack                []navLocation
 	navForward             []navLocation
 	pendingJump            *searchJump // search hit to select once its channel/thread loads
@@ -465,7 +462,6 @@ func NewModel(opts Options) *Model {
 		sidebarFilter:      sf,
 		acDismissedAt:      -1,
 		composerWireMap:    make(map[string]string),
-		aiEphemeral:        make(map[string][]store.Message),
 		inlineImages:       make(map[string]*inlineImageState),
 		avatars:            make(map[string]*avatarState),
 		emojiImgLoading:    make(map[string]bool),
@@ -1091,6 +1087,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, th := range msg.unreadThreads {
 			m.unreadThreadByKey[th.TeamID+"/"+th.ChannelID+"/"+th.ThreadTS] = th
 		}
+		activeDraftKey := ""
+		prevActiveDraft := ""
+		if m.activeChan != nil {
+			tts := ""
+			if m.threadOpen {
+				tts = m.threadTS
+			}
+			activeDraftKey = m.activeChan.TeamID + "/" + m.activeChan.ID + "/" + tts
+			if prev, ok := m.draftsByKey[activeDraftKey]; ok {
+				prevActiveDraft = prev.Text
+			}
+		}
 		m.draftsByKey = make(map[string]store.Draft, len(msg.drafts))
 		for _, d := range msg.drafts {
 			m.draftsByKey[d.TeamID+"/"+d.ChannelID+"/"+d.ThreadTS] = d
@@ -1128,6 +1136,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if m.activeChan != nil {
+			if activeDraftKey != "" {
+				if d, ok := m.draftsByKey[activeDraftKey]; ok && d.Text != "" && d.Text != prevActiveDraft && strings.TrimSpace(m.composer.Value()) == "" && m.editingTS == "" {
+					m.composer.SetValue(d.Text)
+					cmds = append(cmds, m.setStatus("✎ Agent staged draft — press i to review & Enter to send"))
+				}
+			}
 			if fresh, ok := m.channelByID[m.activeChan.ID]; ok {
 				if fresh.LatestTS != "" && (len(m.messages) == 0 || m.messages[len(m.messages)-1].TS < fresh.LatestTS) {
 					cmds = append(cmds, m.loadMessagesCmd(fresh.TeamID, fresh.ID, false))
@@ -1310,8 +1324,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case aiJobResultMsg:
-		return m, m.handleAIJobResult(msg)
+	case agentHandoffReadyMsg:
+		return m, m.handleAgentHandoffReady(msg)
+
+	case agentHandoffExitMsg:
+		if msg.err != nil {
+			return m, tea.Batch(m.loadBootstrapCmd(), m.setError("Agent exited: "+msg.err.Error()))
+		}
+		return m, m.loadBootstrapCmd()
 
 	case actionResultMsg:
 		if msg.err != nil {
@@ -2125,16 +2145,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.modal = modalHelp
 		return m, nil
-	case "ctrl+a":
-		// Non-blocking native @ai shortcut: focus composer with "@ai " so inline command autocomplete opens!
-		m.composer.SetValue("@ai ")
-		m.composer.CursorEnd()
-		m.setFocus(focusComposer)
-		return m, nil
-	case "x":
-		if m.clearEphemeralAIForActive() {
-			return m, m.setStatus("Dismissed AI note")
-		}
+	case "A", "ctrl+a":
+		return m, m.launchAgentHandoffCmd()
+	case "ctrl+u":
+		m.openModal(modalUpload, "Path to file to upload…")
 		return m, nil
 	case ",", "S":
 		m.modal = modalSettings
@@ -2284,9 +2298,6 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			ch := *target
 			return m, m.setChannelMuted(ch, !ch.IsMuted)
 		}
-	case "A":
-		m.openModal(modalUpload, "Path to file to upload…")
-		return m, nil
 	case "V":
 		return m, m.pasteClipboardImageCmd()
 	case "p":
@@ -2566,17 +2577,6 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	rawVal := strings.TrimSpace(m.composer.Value())
-	if action, arg, ok := parseAIComposerCommand(rawVal); ok {
-		m.composer.SetValue("")
-		m.composerWireMap = make(map[string]string)
-		m.clearComposerAutocomplete()
-		if m.threadOpen {
-			m.setFocus(focusThread)
-		} else {
-			m.setFocus(focusTimeline)
-		}
-		return m, m.launchBackgroundAICmd(action, arg)
-	}
 	text := m.expandComposerWireTokens(rawVal)
 	m.composerWireMap = make(map[string]string)
 	m.clearComposerAutocomplete()
@@ -3024,16 +3024,6 @@ func (m *Model) footerText() string {
 	if m.statusLine != "" {
 		return m.statusLine
 	}
-	if m.aiActiveJobs > 0 {
-		label := "✦ AI working in background…"
-		if m.aiRunningLabel != "" {
-			label = fmt.Sprintf("✦ AI %s… (background)", m.aiRunningLabel)
-		}
-		if m.aiActiveJobs > 1 {
-			label = fmt.Sprintf("✦ %d AI jobs running in background…", m.aiActiveJobs)
-		}
-		return m.styles.itemActive.Render(label)
-	}
 	k := m.styles.statusKey.Render
 	modeLabel := "all"
 	if !m.unreadsOnly {
@@ -3050,8 +3040,8 @@ func (m *Model) footerText() string {
 	if len(m.navForward) > 0 {
 		navHint += k("B") + " fwd · "
 	}
-	return fmt.Sprintf("%s%s%s %s · %s jump · %s reply · %s copy · %s read · %s mute · %s settings · %s help",
-		prefix, navHint, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("y"), k("m"), k("M"), k(","), k("?"))
+	return fmt.Sprintf("%s%s%s %s · %s jump · %s reply · %s agent · %s copy · %s read · %s mute · %s settings · %s help",
+		prefix, navHint, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("A"), k("y"), k("m"), k("M"), k(","), k("?"))
 }
 
 func (m *Model) currentNavLocation() (navLocation, bool) {
@@ -3404,11 +3394,7 @@ func (m *Model) renderTimelinePane(originX, w, h int) string {
 		lastRead = m.activeChan.LastRead
 	}
 	baseY := 1 + headerH
-	visMsgs := m.messages
-	if m.activeChan != nil {
-		visMsgs = m.visibleMessagesWithEphemeral(m.messages, m.activeChan.TeamID, m.activeChan.ID, "")
-	}
-	msgView := m.renderMessageList(visMsgs, m.msgIdx, m.focus == focusTimeline, lastRead, originX, w, innerW, listH, baseY, m.timelineHitY, m.timelineThreadY, &m.timelineScroll, m.timelineManualScroll, &m.timelineMaxScroll, &m.timelineCache)
+	msgView := m.renderMessageList(m.messages, m.msgIdx, m.focus == focusTimeline, lastRead, originX, w, innerW, listH, baseY, m.timelineHitY, m.timelineThreadY, &m.timelineScroll, m.timelineManualScroll, &m.timelineMaxScroll, &m.timelineCache)
 	if !m.threadOpen {
 		m.composerRect = clickRect{x1: originX, y1: baseY + listH, x2: originX + w, y2: h}
 	}
@@ -3443,11 +3429,7 @@ func (m *Model) renderThreadPane(originX, w, h int) string {
 		listH = 4
 	}
 	baseY := 1 + headerH
-	visThread := m.threadMsgs
-	if m.activeChan != nil {
-		visThread = m.visibleMessagesWithEphemeral(m.threadMsgs, m.activeChan.TeamID, m.activeChan.ID, m.threadTS)
-	}
-	msgView := m.renderMessageList(visThread, m.threadIdx, m.focus == focusThread, "", originX, w, innerW, listH, baseY, m.threadHitY, nil, &m.threadScroll, m.threadManualScroll, &m.threadMaxScroll, &m.threadCache)
+	msgView := m.renderMessageList(m.threadMsgs, m.threadIdx, m.focus == focusThread, "", originX, w, innerW, listH, baseY, m.threadHitY, nil, &m.threadScroll, m.threadManualScroll, &m.threadMaxScroll, &m.threadCache)
 	m.composerRect = clickRect{x1: originX, y1: baseY + listH, x2: originX + w, y2: h}
 	body := lipgloss.JoinVertical(lipgloss.Left, header, msgView, compView)
 	if bLines := strings.Split(body, "\n"); len(bLines) > h-2 {
@@ -4000,7 +3982,7 @@ func (m *Model) renderModal() string {
 			"  Tab            Autocomplete @user, #channel, :emoji: (or cycle panes)",
 			"  Ctrl+E         Compose message in $EDITOR",
 			"  /              Telescope Search (Hybrid/Local/Semantic/Slack Remote, Tab switches mode)",
-			"  @ai / Ctrl+A   Background AI in composer (@ai draft, @ai summarize, @ai catchup, @ai <question>; x dismisses)",
+			"  A / Ctrl+A     Agent Handoff: open interactive Claude/Codex/Agy split with full thread context + draft-back",
 			"  t / Enter      Open thread for selected message",
 			"  +              Visual emoji picker (react to selected message)",
 			"  Alt+E / Ctrl+O Visual emoji picker while composing (inserts emoji)",
@@ -4009,7 +3991,7 @@ func (m *Model) renderModal() string {
 			"  o              Open link, Huddle, or attachment (OS opener / rex open)",
 			"  v              Fullscreen image preview (Kitty Graphics or half-blocks fallback)",
 			"  Ctrl+V / V     Paste screenshot directly from clipboard (macOS / Linux)",
-			"  A / drag-drop  Drop screenshot or file anywhere on pane to upload",
+			"  Ctrl+U / drop  Upload file path or drag-and-drop screenshot/file anywhere on pane",
 			"  m              Mark channel read",
 			"  M              Mute / unmute channel (syncs to Slack & hides from Unreads)",
 			"  p / f          Pop out to Tab (`p`) or Floating Pane (`f`) [Rex/tmux/Zellij/Kitty]",
