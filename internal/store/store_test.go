@@ -350,3 +350,49 @@ func TestSmartSearchFiltersAndSemanticVectors(t *testing.T) {
 		t.Fatalf("unexpected SearchSemantic results: %+v err=%v", semHits, err)
 	}
 }
+
+func TestListUnreadThreadsEmptyRootTextDoesNotDeadlock(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertWorkspace(Workspace{TeamID: "T1", Name: "Acme", UserID: "U1", UserName: "alice"})
+	_ = st.UpsertChannels([]Channel{{TeamID: "T1", ID: "C1", Name: "eng", Kind: "channel", IsMember: true}})
+	_ = st.UpsertMessage(Message{TeamID: "T1", ChannelID: "C1", TS: "1700001000.000100", UserID: "U1", Text: "Root thread message"})
+
+	// Insert an unread thread with an empty root_text (previously deadlocked MaxOpenConns(1) via nested QueryRow).
+	if err := st.ReplaceUnreadThreads("T1", []UnreadThread{
+		{
+			TeamID:      "T1",
+			ChannelID:   "C1",
+			ThreadTS:    "1700001000.000100",
+			LatestReply: "1700001005.000200",
+			UnreadCount: 1,
+			RootText:    "",
+			LatestText:  "New reply",
+		},
+	}); err != nil {
+		t.Fatalf("ReplaceUnreadThreads: %v", err)
+	}
+
+	threads, err := st.ListUnreadThreads("T1", false)
+	if err != nil {
+		t.Fatalf("ListUnreadThreads: %v", err)
+	}
+	if len(threads) != 1 {
+		t.Fatalf("expected 1 unread thread, got %d", len(threads))
+	}
+	if threads[0].RootText != "Root thread message" {
+		t.Fatalf("expected hydrated RootText from messages join, got %q", threads[0].RootText)
+	}
+
+	inbox, err := st.Inbox("T1", false)
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if len(inbox) != 1 || inbox[0].ThreadTS != "1700001000.000100" {
+		t.Fatalf("unexpected inbox with unread thread: %+v", inbox)
+	}
+}

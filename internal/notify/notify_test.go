@@ -1,6 +1,8 @@
 package notify
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -8,9 +10,9 @@ import (
 func TestNotifierCooldownAndSanitization(t *testing.T) {
 	t.Setenv("SLACK_REX_NO_DESKTOP_NOTIFY", "")
 	n := New(50 * time.Millisecond)
-	var calls [][3]string
-	n.sendFn = func(title, subtitle, body string) error {
-		calls = append(calls, [3]string{title, subtitle, body})
+	var calls []Alert
+	n.sendFn = func(a Alert) error {
+		calls = append(calls, a)
 		return nil
 	}
 
@@ -28,13 +30,42 @@ func TestNotifierCooldownAndSanitization(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("expected 2 sent notifications, got %d", len(calls))
 	}
-	if calls[0][2] != `Hello world "quoted" \test` {
-		t.Fatalf("unexpected sanitized body: %q", calls[0][2])
+	if calls[0].Body != `Hello world "quoted" \test` {
+		t.Fatalf("unexpected sanitized body: %q", calls[0].Body)
 	}
 
 	// After cooldown expires, same key sends again.
 	time.Sleep(60 * time.Millisecond)
-	if !n.Notify("C1", "slack-rex · Alice", "#eng", "After cooldown") {
+	if !n.NotifyAlert(Alert{
+		Key:       "C1",
+		Title:     "slack-rex · Alice",
+		Subtitle:  "#eng",
+		Body:      "After cooldown",
+		ClickArgs: []string{"/usr/local/bin/slack-rex", "jump", "--channel", "C1"},
+	}) {
 		t.Fatalf("expected notification after cooldown to send")
+	}
+	if len(calls) != 3 || !reflect.DeepEqual(calls[2].ClickArgs, []string{"/usr/local/bin/slack-rex", "jump", "--channel", "C1"}) {
+		t.Fatalf("expected ClickArgs to be preserved, got %+v", calls)
+	}
+}
+
+func TestBuildTerminalNotifierArgs(t *testing.T) {
+	args := buildTerminalNotifierArgs(
+		"T1/C1",
+		"slack-rex · Alice",
+		"#eng (thread)",
+		"- leading dash message",
+		[]string{"/path/with space/slack-rex", "jump", "--team", "T1", "--channel", "C1", "--thread", "1700.1", "--ts", "1700.2"},
+	)
+	joined := strings.Join(args, " | ")
+	if !strings.Contains(joined, `\- leading dash message`) {
+		t.Fatalf("expected leading dash in message to be escaped, got %s", joined)
+	}
+	if !strings.Contains(joined, "-group | slack-rex-T1/C1") {
+		t.Fatalf("expected group flag, got %s", joined)
+	}
+	if !strings.Contains(joined, `'/path/with space/slack-rex' 'jump' '--team' 'T1' '--channel' 'C1' '--thread' '1700.1' '--ts' '1700.2'`) {
+		t.Fatalf("expected safely quoted -execute command, got %s", joined)
 	}
 }

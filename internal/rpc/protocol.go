@@ -21,9 +21,10 @@ type Response struct {
 
 // Event is pushed over a `subscribe` stream whenever Slack or local state changes.
 type Event struct {
-	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction | inbox_changed | typing | connected | auth_error | draft_changed | update_available
+	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction | inbox_changed | typing | connected | auth_error | draft_changed | update_available | navigate
 	TeamID    string         `json:"team_id,omitempty"`
 	ChannelID string         `json:"channel_id,omitempty"`
+	ThreadTS  string         `json:"thread_ts,omitempty"`
 	TS        string         `json:"ts,omitempty"`
 	UserID    string         `json:"user_id,omitempty"`
 	Message   *store.Message `json:"message,omitempty"`
@@ -201,4 +202,17 @@ type DraftDeleteParams struct {
 	TeamID   string `json:"team_id,omitempty"`
 	Channel  string `json:"channel"`
 	ThreadTS string `json:"thread_ts,omitempty"`
+}
+
+// NavigateParams asks running slack-rex TUI clients to jump to a channel, thread, or message.
+type NavigateParams struct {
+	TeamID    string `json:"team_id,omitempty"`
+	ChannelID string `json:"channel_id"`
+	ThreadTS  string `json:"thread_ts,omitempty"`
+	MessageTS string `json:"message_ts,omitempty"`
+}
+
+// NavigateResult reports how many live event subscribers received the navigate event.
+type NavigateResult struct {
+	Delivered int `json:"delivered"`
 }

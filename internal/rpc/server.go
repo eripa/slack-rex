@@ -46,6 +46,13 @@ func (s *Server) Broadcast(ev Event) {
 	}
 }
 
+// SubscriberCount returns the number of currently connected event subscribers.
+func (s *Server) SubscriberCount() int {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	return len(s.subs)
+}
+
 func (s *Server) addSub() chan Event {
 	ch := make(chan Event, 128)
 	s.subMu.Lock()

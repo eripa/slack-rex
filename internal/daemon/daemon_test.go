@@ -93,4 +93,36 @@ func TestDaemonRPCEndToEnd(t *testing.T) {
 	if len(inboxAny.([]store.InboxItem)) != 0 {
 		t.Fatalf("expected inbox zero after send, got %+v", inboxAny)
 	}
+
+	// 3. Navigate RPC broadcasts target without error
+	rawNav, _ := json.Marshal(rpc.NavigateParams{TeamID: "T1", ChannelID: "@alice", ThreadTS: "1700.1", MessageTS: "1700.2"})
+	navAny, err := d.handleRPC(ctx, "navigate", rawNav)
+	if err != nil {
+		t.Fatalf("navigate: %v", err)
+	}
+	if _, ok := navAny.(rpc.NavigateResult); !ok {
+		t.Fatalf("expected NavigateResult, got %T", navAny)
+	}
+}
+
+func TestDaemonInstanceLockPreventsDuplicates(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "daemon.lock")
+	l1, err := acquireInstanceLock(lockPath)
+	if err != nil {
+		t.Fatalf("first acquireInstanceLock: %v", err)
+	}
+	defer l1.Release()
+
+	if l2, err := acquireInstanceLock(lockPath); err == nil {
+		l2.Release()
+		t.Fatalf("expected second acquireInstanceLock to fail while lock held")
+	}
+
+	l1.Release()
+
+	l3, err := acquireInstanceLock(lockPath)
+	if err != nil {
+		t.Fatalf("expected acquireInstanceLock after Release to succeed, got %v", err)
+	}
+	l3.Release()
 }

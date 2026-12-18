@@ -10,12 +10,21 @@ import (
 	"time"
 )
 
+// Alert describes a desktop notification with optional click-to-jump command arguments.
+type Alert struct {
+	Key       string
+	Title     string
+	Subtitle  string
+	Body      string
+	ClickArgs []string
+}
+
 // Notifier dispatches rate-limited native OS desktop notifications (macOS / Linux).
 type Notifier struct {
 	mu       sync.Mutex
 	lastSent map[string]time.Time
 	cooldown time.Duration
-	sendFn   func(title, subtitle, body string) error
+	sendFn   func(Alert) error
 }
 
 // New creates a Notifier with a per-channel cooldown to prevent notification floods.
@@ -26,42 +35,65 @@ func New(cooldown time.Duration) *Notifier {
 	return &Notifier{
 		lastSent: make(map[string]time.Time),
 		cooldown: cooldown,
-		sendFn:   Send,
+		sendFn:   SendAlert,
 	}
 }
 
 // Notify sends a desktop notification unless throttled for key or disabled via env.
 func (n *Notifier) Notify(key, title, subtitle, body string) bool {
+	return n.NotifyAlert(Alert{
+		Key:      key,
+		Title:    title,
+		Subtitle: subtitle,
+		Body:     body,
+	})
+}
+
+// NotifyAlert sends a desktop notification (with optional click action) unless throttled or disabled.
+func (n *Notifier) NotifyAlert(alert Alert) bool {
 	if n == nil || os.Getenv("SLACK_REX_NO_DESKTOP_NOTIFY") != "" {
 		return false
 	}
 	now := time.Now()
 	n.mu.Lock()
-	if key != "" {
-		if prev, ok := n.lastSent[key]; ok && now.Sub(prev) < n.cooldown {
+	if alert.Key != "" {
+		if prev, ok := n.lastSent[alert.Key]; ok && now.Sub(prev) < n.cooldown {
 			n.mu.Unlock()
 			return false
 		}
-		n.lastSent[key] = now
+		n.lastSent[alert.Key] = now
 	}
 	fn := n.sendFn
 	n.mu.Unlock()
 	if fn == nil {
 		return false
 	}
-	_ = fn(cleanText(title, 80), cleanText(subtitle, 80), cleanText(body, 220))
+	alert.Title = cleanText(alert.Title, 80)
+	alert.Subtitle = cleanText(alert.Subtitle, 80)
+	alert.Body = cleanText(alert.Body, 220)
+	_ = fn(alert)
 	return true
 }
 
-// Send dispatches a single native OS desktop notification using safe argument passing
-// (zero shell or AppleScript interpolation).
+// Send dispatches a single native OS desktop notification without a click action.
 func Send(title, subtitle, body string) error {
+	return SendAlert(Alert{
+		Title:    title,
+		Subtitle: subtitle,
+		Body:     body,
+	})
+}
+
+// SendAlert dispatches a single native OS desktop notification using safe argument passing.
+// On macOS it prefers `terminal-notifier` when available (enabling click-to-jump via -execute),
+// and falls back to `osascript` with AppleScript argv passing.
+func SendAlert(alert Alert) error {
 	if os.Getenv("SLACK_REX_NO_DESKTOP_NOTIFY") != "" {
 		return nil
 	}
-	title = cleanText(title, 80)
-	subtitle = cleanText(subtitle, 80)
-	body = cleanText(body, 220)
+	title := cleanText(alert.Title, 80)
+	subtitle := cleanText(alert.Subtitle, 80)
+	body := cleanText(alert.Body, 220)
 	if title == "" {
 		title = "slack-rex"
 	}
@@ -74,6 +106,12 @@ func Send(title, subtitle, body string) error {
 
 	switch runtime.GOOS {
 	case "darwin":
+		if tn := findTerminalNotifier(); tn != "" {
+			args := buildTerminalNotifierArgs(alert.Key, title, subtitle, body, alert.ClickArgs)
+			if err := exec.CommandContext(ctx, tn, args...).Run(); err == nil {
+				return nil
+			}
+		}
 		if _, err := exec.LookPath("osascript"); err != nil {
 			return nil
 		}
@@ -97,6 +135,53 @@ func Send(title, subtitle, body string) error {
 		return exec.CommandContext(ctx, "notify-send", "-a", "slack-rex", "--", fullTitle, body).Run()
 	}
 	return nil
+}
+
+func findTerminalNotifier() string {
+	if p, err := exec.LookPath("terminal-notifier"); err == nil && p != "" {
+		return p
+	}
+	for _, c := range []string{"/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier"} {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+func buildTerminalNotifierArgs(key, title, subtitle, body string, clickArgs []string) []string {
+	safeFlagVal := func(s string) string {
+		if strings.HasPrefix(s, "-") {
+			return "\\" + s
+		}
+		return s
+	}
+	args := []string{
+		"-title", safeFlagVal(title),
+		"-message", safeFlagVal(body),
+		"-sound", "default",
+	}
+	if subtitle != "" {
+		args = append(args, "-subtitle", safeFlagVal(subtitle))
+	}
+	if key != "" {
+		args = append(args, "-group", "slack-rex-"+key)
+	}
+	if cmd := shellQuoteCommand(clickArgs); cmd != "" {
+		args = append(args, "-execute", cmd)
+	}
+	return args
+}
+
+func shellQuoteCommand(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(argv))
+	for _, arg := range argv {
+		parts = append(parts, "'"+strings.ReplaceAll(arg, "'", `'\''`)+"'")
+	}
+	return strings.Join(parts, " ")
 }
 
 func cleanText(s string, maxRunes int) string {

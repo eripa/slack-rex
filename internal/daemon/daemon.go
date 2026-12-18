@@ -93,6 +93,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err := d.paths.EnsureDirs(); err != nil {
 		return err
 	}
+	if d.paths.DataDir != "" {
+		lock, err := acquireInstanceLock(filepath.Join(d.paths.DataDir, "daemon.lock"))
+		if err != nil {
+			return err
+		}
+		defer lock.Release()
+	}
 	_ = os.WriteFile(d.paths.PIDPath, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	defer os.Remove(d.paths.PIDPath)
 
@@ -566,7 +573,23 @@ func (d *Daemon) maybeDesktopNotify(ev slack.StreamEvent, isThreadOnly, threadPa
 		body = "Sent " + ev.Message.Files[0].Name
 	}
 	key := ev.TeamID + "/" + ev.ChannelID
-	go d.notifier.Notify(key, title, subtitle, body)
+	var clickArgs []string
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		clickArgs = []string{exe, "jump", "--team", ev.TeamID, "--channel", ev.ChannelID}
+		if isThreadOnly && ev.Message.ThreadTS != "" {
+			clickArgs = append(clickArgs, "--thread", ev.Message.ThreadTS)
+		}
+		if ev.TS != "" {
+			clickArgs = append(clickArgs, "--ts", ev.TS)
+		}
+	}
+	go d.notifier.NotifyAlert(notify.Alert{
+		Key:       key,
+		Title:     title,
+		Subtitle:  subtitle,
+		Body:      body,
+		ClickArgs: clickArgs,
+	})
 }
 
 func (d *Daemon) selfUserID(teamID string) string {
@@ -763,6 +786,29 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 			}()
 		}
 		return map[string]bool{"ok": true}, nil
+
+	case "navigate":
+		var p rpc.NavigateParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.ChannelID) == "" {
+			return nil, errors.New("channel_id is required")
+		}
+		teamID, chanID := p.TeamID, p.ChannelID
+		if ch, err := d.store.ResolveChannel(p.TeamID, p.ChannelID); err == nil {
+			teamID = ch.TeamID
+			chanID = ch.ID
+		}
+		delivered := d.rpcServer.SubscriberCount()
+		d.rpcServer.Broadcast(rpc.Event{
+			Type:      "navigate",
+			TeamID:    teamID,
+			ChannelID: chanID,
+			ThreadTS:  p.ThreadTS,
+			TS:        p.MessageTS,
+		})
+		return rpc.NavigateResult{Delivered: delivered}, nil
 
 	case "cloud_sync":
 		var p struct {

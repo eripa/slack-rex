@@ -1368,17 +1368,21 @@ func (s *Store) ListUnreadThreads(teamID string, includeMuted bool) ([]UnreadThr
 	}
 
 	query := `
-		SELECT team_id, channel_id, thread_ts, last_read, latest_reply,
-		       unread_count, mention_count, root_user_id, root_text, latest_text, updated_at
-		FROM unread_threads
-		WHERE (unread_count > 0 OR mention_count > 0)
+		SELECT ut.team_id, ut.channel_id, ut.thread_ts, ut.last_read, ut.latest_reply,
+		       ut.unread_count, ut.mention_count, ut.root_user_id,
+		       COALESCE(NULLIF(ut.root_text, ''), m.text, ''),
+		       ut.latest_text, ut.updated_at
+		FROM unread_threads ut
+		LEFT JOIN messages m
+		  ON m.team_id = ut.team_id AND m.channel_id = ut.channel_id AND m.ts = ut.thread_ts
+		WHERE (ut.unread_count > 0 OR ut.mention_count > 0)
 	`
 	var args []any
 	if teamID != "" {
-		query += ` AND team_id = ?`
+		query += ` AND ut.team_id = ?`
 		args = append(args, teamID)
 	}
-	query += ` ORDER BY mention_count DESC, latest_reply DESC, thread_ts DESC`
+	query += ` ORDER BY ut.mention_count DESC, ut.latest_reply DESC, ut.thread_ts DESC`
 
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
@@ -1405,12 +1409,6 @@ func (s *Store) ListUnreadThreads(teamID string, includeMuted bool) ([]UnreadThr
 		}
 		if t.IsMuted && !includeMuted {
 			continue
-		}
-		if strings.TrimSpace(t.RootText) == "" {
-			var rt string
-			if err := s.db.QueryRow(`SELECT text FROM messages WHERE team_id = ? AND channel_id = ? AND ts = ?`, t.TeamID, t.ChannelID, t.ThreadTS).Scan(&rt); err == nil && rt != "" {
-				t.RootText = rt
-			}
 		}
 		out = append(out, t)
 	}

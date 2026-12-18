@@ -1440,6 +1440,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.loadPresenceCmd())
 		case "inbox_changed", "auth_error", "connected", "draft_changed", "update_available", "users_changed":
 			cmds = append(cmds, m.loadBootstrapCmd())
+		case "navigate":
+			if !m.popoutMode && ev.ChannelID != "" {
+				hit := store.Message{
+					TeamID:    ev.TeamID,
+					ChannelID: ev.ChannelID,
+					TS:        ev.TS,
+					ThreadTS:  ev.ThreadTS,
+				}
+				if hit.TS == "" {
+					hit.TS = hit.ThreadTS
+				}
+				if hit.TS != "" {
+					cmds = append(cmds, m.jumpToSearchHit(hit))
+				} else {
+					m.pushNavHistory()
+					m.modal = modalNone
+					m.modalInput.Blur()
+					m.threadOpen = false
+					m.threadTS = ""
+					m.setFocus(focusTimeline)
+					cmds = append(cmds, m.loadMessagesCmd(ev.TeamID, ev.ChannelID, true))
+				}
+			}
 		case "message", "message_changed", "message_deleted", "reaction":
 			if ev.Type == "message" && ev.ChannelID == m.typingChanID && (m.typingUserID == "" || ev.UserID == m.typingUserID) {
 				m.typingNotice = ""
