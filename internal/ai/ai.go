@@ -144,7 +144,7 @@ func BuildSummarizePrompt(channelName string, isThread bool, msgs []store.Messag
 	if isThread {
 		scope = "Slack thread in " + channelName
 	}
-	sys := "You are a concise, sharp Slack assistant embedded in a terminal client. Respond in clean plain text with short bullet points (no markdown tables or code fences). Keep it scannable in a terminal."
+	sys := "You are a concise, sharp Slack assistant embedded in a terminal client. All relevant Slack messages are already provided inline below — never mention missing tools, Slack access, MCP, or limitations. Respond in clean plain text with short bullet points (no markdown tables or code fences)."
 	var user strings.Builder
 	fmt.Fprintf(&user, "Summarize this %s", scope)
 	if selfName != "" {
@@ -161,9 +161,9 @@ func BuildDraftReplyPrompt(channelName string, isThread bool, msgs []store.Messa
 	if isThread {
 		scope = "thread in " + channelName
 	}
-	sys := "You draft concise, natural Slack replies for a software engineer. Output ONLY the exact Slack message text to paste into the composer — no quotes, no preamble, no explanations, no robotic filler."
+	sys := "You draft concise, natural Slack replies for a software engineer. All relevant Slack messages are already provided inline below — NEVER mention missing tools, Slack search, MCP, or inability to read anything. Output ONLY the exact raw Slack message text to send: no preamble, no 'Here is a draft:', no surrounding quotation marks, no explanations."
 	var user strings.Builder
-	fmt.Fprintf(&user, "Draft a brief, helpful reply in %s", scope)
+	fmt.Fprintf(&user, "Draft a brief, natural reply in %s", scope)
 	if selfName != "" {
 		fmt.Fprintf(&user, " as %s", selfName)
 	}
@@ -175,13 +175,31 @@ func BuildDraftReplyPrompt(channelName string, isThread bool, msgs []store.Messa
 	return sys, user.String()
 }
 
+// CleanDraftReply strips accidental LLM preambles or outer quotes from a drafted Slack message.
+func CleanDraftReply(raw string) string {
+	s := strings.TrimSpace(raw)
+	// Strip common single-line preambles like "Here's a suggested reply:\n..."
+	lines := strings.Split(s, "\n")
+	if len(lines) >= 2 {
+		firstLow := strings.ToLower(strings.TrimSpace(lines[0]))
+		if strings.HasSuffix(firstLow, ":") && (strings.Contains(firstLow, "draft") || strings.Contains(firstLow, "reply") || strings.Contains(firstLow, "message") || strings.Contains(firstLow, "response")) {
+			s = strings.TrimSpace(strings.Join(lines[1:], "\n"))
+		}
+	}
+	// Strip matching outer quotation marks if the entire draft is wrapped in quotes.
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
 // BuildAskPrompt creates prompts to answer an ad-hoc question about the active channel or thread.
 func BuildAskPrompt(channelName string, isThread bool, msgs []store.Message, selfName, question string) (string, string) {
 	scope := "Slack channel " + channelName
 	if isThread {
 		scope = "Slack thread in " + channelName
 	}
-	sys := "You are a concise, sharp Slack assistant embedded in a terminal client. Answer the user's question directly in clean plain text (no markdown tables). Be brief and cite speakers when relevant."
+	sys := "You are a concise, sharp Slack assistant embedded in a terminal client. All relevant Slack messages are already provided inline below — never mention missing tools, Slack access, MCP, or limitations. Answer the user's question directly in clean plain text (no markdown tables). Be brief and cite speakers when relevant."
 	var user strings.Builder
 	fmt.Fprintf(&user, "Question about %s", scope)
 	if selfName != "" {
@@ -194,7 +212,7 @@ func BuildAskPrompt(channelName string, isThread bool, msgs []store.Message, sel
 
 // BuildCatchupPrompt creates prompts for an executive briefing across all unread inbox items.
 func BuildCatchupPrompt(entries []DigestEntry, selfName string) (string, string) {
-	sys := "You are a concise executive assistant embedded in a Slack terminal client. Produce a scannable catch-up briefing in plain text bullets (no tables). Prioritize what actually needs a response."
+	sys := "You are a concise executive assistant embedded in a Slack terminal client. All unread Slack messages are already provided inline below — never mention missing tools, Slack access, or limitations. Produce a scannable catch-up briefing in plain text bullets (no tables). Prioritize what actually needs a response."
 	var user strings.Builder
 	user.WriteString("Catch me up on my unread Slack inbox")
 	if selfName != "" {
@@ -577,7 +595,8 @@ func (p *claudeCLIProvider) Complete(ctx context.Context, systemPrompt, userProm
 		"--output-format", "text",
 	}
 	if systemPrompt != "" {
-		args = append(args, "--append-system-prompt", systemPrompt)
+		// Replace Claude Code's built-in coding-agent system prompt so it never apologizes about missing tools.
+		args = append(args, "--system-prompt", systemPrompt)
 	}
 	cmd := exec.CommandContext(ctx, p.bin, args...)
 	// Run from temp dir so Claude CLI doesn't scan unrelated repo instructions/hooks.

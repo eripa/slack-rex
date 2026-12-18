@@ -178,6 +178,14 @@ func (m *Model) launchBackgroundAICmd(action, arg string) tea.Cmd {
 		}
 		provLabel := p.Name() + " · " + p.Model()
 
+		// If drafting/summarizing/asking in a thread whose replies haven't loaded yet, fetch them first!
+		if isThread && len(msgs) <= 1 && cl != nil && tts != "" {
+			var tr rpc.MessagesResult
+			if err := cl.Call(ctx, "thread", rpc.ThreadParams{TeamID: ch.TeamID, Channel: ch.ID, ThreadTS: tts, Refresh: true}, &tr); err == nil && len(tr.Messages) > 0 {
+				msgs = tr.Messages
+			}
+		}
+
 		var sys, user string
 		switch action {
 		case "summarize":
@@ -213,7 +221,10 @@ func (m *Model) launchBackgroundAICmd(action, arg string) tea.Cmd {
 			for _, it := range items {
 				var imsgs []store.Message
 				if it.Kind == "thread" && it.ThreadTS != "" {
-					_ = cl.Call(ctx, "thread", rpc.ThreadParams{TeamID: it.TeamID, Channel: it.ChannelID, ThreadTS: it.ThreadTS}, &imsgs)
+					var tr rpc.MessagesResult
+					if err := cl.Call(ctx, "thread", rpc.ThreadParams{TeamID: it.TeamID, Channel: it.ChannelID, ThreadTS: it.ThreadTS}, &tr); err == nil {
+						imsgs = tr.Messages
+					}
 				} else {
 					var mr rpc.MessagesResult
 					if err := cl.Call(ctx, "messages", rpc.MessagesParams{TeamID: it.TeamID, Channel: it.ChannelID, Limit: 8}, &mr); err == nil {
@@ -231,6 +242,9 @@ func (m *Model) launchBackgroundAICmd(action, arg string) tea.Cmd {
 				action: action, teamID: ch.TeamID, channelID: ch.ID, channelName: ch.DisplayName, threadTS: tts,
 				provider: provLabel, err: err,
 			}
+		}
+		if action == "draft" {
+			out = ai.CleanDraftReply(out)
 		}
 
 		var saved *store.Draft

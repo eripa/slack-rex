@@ -413,11 +413,14 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		for _, it := range items {
 			var msgs []store.Message
 			if it.Kind == "thread" && it.ThreadTS != "" {
-				_ = s.caller.Call(ctx, "thread", rpc.ThreadParams{
+				var tr rpc.MessagesResult
+				if err := s.caller.Call(ctx, "thread", rpc.ThreadParams{
 					TeamID:   it.TeamID,
 					Channel:  it.ChannelID,
 					ThreadTS: it.ThreadTS,
-				}, &msgs)
+				}, &tr); err == nil {
+					msgs = tr.Messages
+				}
 			} else {
 				var res rpc.MessagesResult
 				if err := s.caller.Call(ctx, "messages", rpc.MessagesParams{
@@ -466,14 +469,14 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			return "error: channel is required", true
 		}
 		if args.ThreadTS != "" {
-			var msgs []store.Message
+			var res rpc.MessagesResult
 			err := s.caller.Call(ctx, "thread", rpc.ThreadParams{
 				TeamID:   args.TeamID,
 				Channel:  args.Channel,
 				ThreadTS: args.ThreadTS,
 				Refresh:  args.Refresh,
-			}, &msgs)
-			return marshal(msgs, err)
+			}, &res)
+			return marshal(res, err)
 		}
 		if args.Limit <= 0 {
 			args.Limit = 30

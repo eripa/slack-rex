@@ -1919,7 +1919,7 @@ func (m *Model) resizeComposer() {
 }
 
 func (m *Model) loadDraftIntoComposer() {
-	if m.activeChan == nil || m.editingTS != "" {
+	if m.activeChan == nil || m.editingTS != "" || m.focus == focusComposer {
 		return
 	}
 	tts := ""
@@ -2565,7 +2565,17 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 	}
 
 	m.composer.SetValue("")
-	m.setFocus(focusTimeline)
+	draftKey := ch.TeamID + "/" + ch.ID + "/" + tts
+	_, hadDraft := m.draftsByKey[draftKey]
+	if hadDraft {
+		delete(m.draftsByKey, draftKey)
+		m.rebuildSidebarRows()
+	}
+	if m.threadOpen {
+		m.setFocus(focusThread)
+	} else {
+		m.setFocus(focusTimeline)
+	}
 	return m, func() tea.Msg {
 		err := m.client.Call(m.ctx, "send", rpc.SendParams{
 			TeamID:   ch.TeamID,
@@ -2573,6 +2583,13 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 			Text:     text,
 			ThreadTS: tts,
 		}, nil)
+		if err == nil && hadDraft {
+			_ = m.client.Call(m.ctx, "draft_delete", rpc.DraftDeleteParams{
+				TeamID:   ch.TeamID,
+				Channel:  ch.ID,
+				ThreadTS: tts,
+			}, nil)
+		}
 		return actionResultMsg{status: "Sent to " + ch.DisplayName, err: err, reload: true, reInbox: true}
 	}
 }

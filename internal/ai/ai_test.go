@@ -85,7 +85,10 @@ func TestAIProvidersAndPrompts(t *testing.T) {
 	// Prompt builders produce clean context.
 	msgs := []store.Message{{AuthorName: "Alice", Text: "Can we deploy v0.4 today?"}}
 	sys, usr := BuildDraftReplyPrompt("#engineering", true, msgs, "Kevin", "say yes after lunch")
-	if !strings.Contains(sys, "ONLY the exact Slack message") || !strings.Contains(usr, "say yes after lunch") {
+	if !strings.Contains(sys, "ONLY the exact raw Slack message") || !strings.Contains(usr, "say yes after lunch") {
 		t.Fatalf("unexpected draft prompt: sys=%q usr=%q", sys, usr)
+	}
+	if got := CleanDraftReply("Here's a suggested reply:\n\"Yep, shipping right after lunch!\""); got != "Yep, shipping right after lunch!" {
+		t.Fatalf("unexpected CleanDraftReply: %q", got)
 	}
 }
