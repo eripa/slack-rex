@@ -60,6 +60,14 @@ type sidebarRow struct {
 	channel *store.Channel
 }
 
+type navLocation struct {
+	teamID      string
+	channelID   string
+	displayName string
+	threadOpen  bool
+	threadTS    string
+}
+
 // Tea messages for async RPC results & live daemon events.
 type (
 	bootstrapMsg struct {
@@ -250,6 +258,8 @@ type Model struct {
 	searchRes      []store.Message
 	searchIdx      int
 	searchRem      bool
+	navBack        []navLocation
+	navForward     []navLocation
 	emojiCatalog   []EmojiEntry
 	emojiIdx       int
 	emojiForInsert bool // true: insert into composer; false: react to selected message
@@ -1155,6 +1165,7 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			if sel := m.selectedSidebarChannel(); sel != nil {
 				ch := *sel
 				if m.activeChan == nil || m.activeChan.ID != ch.ID {
+					m.pushNavHistory()
 					m.timelineScroll = -1
 					m.timelineManualScroll = false
 				}
@@ -1273,6 +1284,9 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 				filtered := m.filteredChannels(m.modalInput.Value())
 				if r.idx >= 0 && r.idx < len(filtered) {
 					ch := filtered[r.idx]
+					if m.activeChan == nil || m.activeChan.ID != ch.ID {
+						m.pushNavHistory()
+					}
 					m.modal = modalNone
 					m.modalInput.Blur()
 					m.activeChan = &ch
@@ -1281,6 +1295,7 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 					m.threadTS = ""
 					m.threadScroll = -1
 					m.setFocus(focusTimeline)
+					m.resizeComposer()
 					return m, m.loadMessagesCmd(ch.TeamID, ch.ID, false)
 				}
 			}
@@ -1290,6 +1305,7 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 		for _, r := range m.modalItemHits {
 			if r.contains(x, y) && r.idx >= 0 && r.idx < len(m.searchRes) {
 				hit := m.searchRes[r.idx]
+				m.pushNavHistory()
 				m.modal = modalNone
 				m.modalInput.Blur()
 				m.setFocus(focusTimeline)
@@ -1510,6 +1526,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.resizeComposer()
 		}
 		return m, nil
+	case "b", "alt+left", "alt+[":
+		return m, m.navigateBack()
+	case "B", "alt+right", "alt+]":
+		return m, m.navigateForward()
 	case "w":
 		m.cycleWorkspace()
 		return m, m.loadBootstrapCmd()
@@ -1644,6 +1664,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if sel := m.selectedSidebarChannel(); sel != nil {
 				ch := *sel
 				if m.activeChan == nil || m.activeChan.ID != ch.ID {
+					m.pushNavHistory()
 					m.timelineScroll = -1
 				}
 				m.activeChan = &ch
@@ -2072,10 +2093,14 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modalInput.Blur()
 			if m.switcherIdx >= 0 && m.switcherIdx < len(filtered) {
 				ch := filtered[m.switcherIdx]
+				if m.activeChan == nil || m.activeChan.ID != ch.ID {
+					m.pushNavHistory()
+				}
 				m.activeChan = &ch
 				m.threadOpen = false
 				m.threadTS = ""
 				m.setFocus(focusTimeline)
+				m.resizeComposer()
 				return m, m.loadMessagesCmd(ch.TeamID, ch.ID, false)
 			}
 			return m, nil
@@ -2103,6 +2128,7 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "enter":
 			if len(m.searchRes) > 0 && m.searchIdx < len(m.searchRes) && strings.TrimSpace(m.modalInput.Value()) != "" {
 				hit := m.searchRes[m.searchIdx]
+				m.pushNavHistory()
 				m.modal = modalNone
 				m.modalInput.Blur()
 				m.setFocus(focusTimeline)
@@ -2353,8 +2379,102 @@ func (m *Model) footerText() string {
 	if m.latestVersion != "" {
 		prefix = m.styles.badgeUnread.Render("⬆ "+m.latestVersion+" available") + " (" + k("U") + " update) · "
 	}
-	return fmt.Sprintf("%s%s %s · %s jump · %s reply · %s thread · %s read · %s mute · %s react · %s help",
-		prefix, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("t"), k("m"), k("M"), k("+"), k("?"))
+	backHint := ""
+	if len(m.navBack) > 0 {
+		backHint = k("b") + " back · "
+	}
+	return fmt.Sprintf("%s%s%s %s · %s jump · %s reply · %s thread · %s read · %s mute · %s react · %s help",
+		prefix, backHint, k("u"), modeLabel, k("Ctrl+K"), k("i"), k("t"), k("m"), k("M"), k("+"), k("?"))
+}
+
+func (m *Model) currentNavLocation() (navLocation, bool) {
+	if m.activeChan == nil {
+		return navLocation{}, false
+	}
+	return navLocation{
+		teamID:      m.activeChan.TeamID,
+		channelID:   m.activeChan.ID,
+		displayName: m.activeChan.DisplayName,
+		threadOpen:  m.threadOpen,
+		threadTS:    m.threadTS,
+	}, true
+}
+
+func (m *Model) pushNavHistory() {
+	loc, ok := m.currentNavLocation()
+	if !ok {
+		return
+	}
+	if len(m.navBack) > 0 && m.navBack[len(m.navBack)-1] == loc {
+		return
+	}
+	m.navBack = append(m.navBack, loc)
+	if len(m.navBack) > 50 {
+		m.navBack = m.navBack[len(m.navBack)-50:]
+	}
+	m.navForward = nil
+}
+
+func (m *Model) navigateToLocation(loc navLocation) tea.Cmd {
+	if ch, ok := m.channelByID[loc.channelID]; ok {
+		c := ch
+		m.activeChan = &c
+	} else {
+		m.activeChan = &store.Channel{
+			TeamID:      loc.teamID,
+			ID:          loc.channelID,
+			DisplayName: loc.displayName,
+		}
+	}
+	m.threadOpen = loc.threadOpen
+	m.threadTS = loc.threadTS
+	m.timelineScroll = -1
+	m.timelineManualScroll = false
+	m.threadScroll = -1
+	m.threadManualScroll = false
+	if loc.threadOpen {
+		m.setFocus(focusThread)
+	} else {
+		m.setFocus(focusTimeline)
+	}
+	m.resizeComposer()
+	return m.loadMessagesCmd(loc.teamID, loc.channelID, false)
+}
+
+func (m *Model) navigateBack() tea.Cmd {
+	if len(m.navBack) == 0 {
+		m.statusLine = "No previous screen in history"
+		return nil
+	}
+	prev := m.navBack[len(m.navBack)-1]
+	m.navBack = m.navBack[:len(m.navBack)-1]
+	if cur, ok := m.currentNavLocation(); ok {
+		m.navForward = append(m.navForward, cur)
+	}
+	label := prev.displayName
+	if label == "" {
+		label = prev.channelID
+	}
+	m.statusLine = "← Back to " + label
+	return m.navigateToLocation(prev)
+}
+
+func (m *Model) navigateForward() tea.Cmd {
+	if len(m.navForward) == 0 {
+		m.statusLine = "No forward screen in history"
+		return nil
+	}
+	next := m.navForward[len(m.navForward)-1]
+	m.navForward = m.navForward[:len(m.navForward)-1]
+	if cur, ok := m.currentNavLocation(); ok {
+		m.navBack = append(m.navBack, cur)
+	}
+	label := next.displayName
+	if label == "" {
+		label = next.channelID
+	}
+	m.statusLine = "→ Forward to " + label
+	return m.navigateToLocation(next)
 }
 
 func (m *Model) renderSidebar(w, h int) string {
@@ -3355,6 +3475,7 @@ func (m *Model) renderModal() string {
 			"  m              Mark channel read (clears OSC 7501 badge)",
 			"  M              Mute / unmute channel (syncs to Slack & hides from Unreads)",
 			"  p / f          Pop out to Rex Tab (`p`) or Floating Pane (`f`)",
+			"  b / B          Navigate Back (`b` / Alt+←) or Forward (`B` / Alt+→)",
 			"  [              Toggle sidebar    |   w   Cycle workspace",
 			"  r              Refresh history   |   U   Update to latest release",
 			"  q              Quit",

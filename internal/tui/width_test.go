@@ -395,3 +395,42 @@ func TestPopoutChannelEscClosesThread(t *testing.T) {
 		t.Fatalf("dedicated thread popout should remain open on Esc")
 	}
 }
+
+func TestNavigationBackAndForwardFromSearchJump(t *testing.T) {
+	// Simulate being in a popped-out channel (#battery-chat), searching into #general,
+	// then pressing 'b' (Back) and 'B' (Forward).
+	m := NewModel(Options{SocketPath: "test", Channel: "C_BAT"})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	bat := store.Channel{TeamID: "T1", ID: "C_BAT", DisplayName: "#battery-chat", Kind: "channel"}
+	gen := store.Channel{TeamID: "T1", ID: "C_GEN", DisplayName: "#general", Kind: "channel"}
+	m.channelByID["C_BAT"] = bat
+	m.channelByID["C_GEN"] = gen
+	m.activeChan = &bat
+	m.threadOpen = true
+	m.threadTS = "1700000001.000100"
+	m.focus = focusThread
+
+	// Open search modal and jump to a hit in #general.
+	m.modal = modalSearch
+	m.modalInput.SetValue("deploy")
+	m.searchRes = []store.Message{{TeamID: "T1", ChannelID: "C_GEN", TS: "1700000099.000100", Text: "deploy"}}
+	m.searchIdx = 0
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	// Simulate messagesLoadedMsg arriving for #general.
+	m.Update(messagesLoadedMsg{channel: gen, messages: []store.Message{{TeamID: "T1", ChannelID: "C_GEN", TS: "1700000099.000100", Text: "deploy"}}})
+	if m.activeChan == nil || m.activeChan.ID != "C_GEN" {
+		t.Fatalf("expected activeChan C_GEN after search jump, got %+v", m.activeChan)
+	}
+
+	// Press 'b' to go back to #battery-chat (restoring its open thread too!).
+	m.Update(tea.KeyPressMsg{Code: 'b', Text: "b"})
+	if m.activeChan == nil || m.activeChan.ID != "C_BAT" || !m.threadOpen || m.threadTS != "1700000001.000100" {
+		t.Fatalf("expected back to restore #battery-chat + thread, got chan=%+v threadOpen=%v ts=%q", m.activeChan, m.threadOpen, m.threadTS)
+	}
+
+	// Press 'B' to go forward back to #general.
+	m.Update(tea.KeyPressMsg{Code: 'B', Text: "B"})
+	if m.activeChan == nil || m.activeChan.ID != "C_GEN" {
+		t.Fatalf("expected forward to return to #general, got %+v", m.activeChan)
+	}
+}
