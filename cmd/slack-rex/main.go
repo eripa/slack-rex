@@ -1335,15 +1335,15 @@ func focusSlackHostApp() {
 	if runtime.GOOS != "darwin" {
 		return
 	}
-	// If Rex is installed/running, switch its macOS app client to the Slack session and activate Rex.
+	// If Rex is installed/running, switch its macOS app client directly to the Slack session.
 	if rexBin := findRexBinary(); rexBin != "" {
-		args := []string{"do", "slack_open"}
-		if clientID := findRexAppClientID(rexBin); clientID != "" {
-			args = []string{"-C", clientID, "do", "slack_open"}
+		if sessionID := findSlackRexSessionID(rexBin); sessionID != "" {
+			if clientID := findRexAppClientID(rexBin); clientID != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = exec.CommandContext(ctx, rexBin, "-C", clientID, "do", "session.select", "session_id="+sessionID).Run()
+				cancel()
+			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = exec.CommandContext(ctx, rexBin, args...).Run()
-		cancel()
 	}
 	if _, err := os.Stat("/Applications/Rex.app"); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1363,6 +1363,30 @@ func focusSlackHostApp() {
 			return
 		}
 	}
+}
+
+func findSlackRexSessionID(rexBin string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, rexBin, "session", "list", "--json").Output()
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		Sessions []struct {
+			SessionID string `json:"session_id"`
+			Label     string `json:"label"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal(out, &payload); err != nil {
+		return ""
+	}
+	for _, s := range payload.Sessions {
+		if strings.EqualFold(strings.TrimSpace(s.Label), "slack") {
+			return s.SessionID
+		}
+	}
+	return ""
 }
 
 func findRexAppClientID(rexBin string) string {
