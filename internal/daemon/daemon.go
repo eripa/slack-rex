@@ -347,6 +347,13 @@ func (d *Daemon) syncCounts(ctx context.Context, rt *workspaceRuntime) {
 	apply(counts.Channels, false)
 	apply(counts.MPIMs, true)
 	apply(counts.IMs, true)
+
+	// Sync unread subscribed threads so buried thread replies surface in the unified Unreads feed.
+	if threads, terr := rt.client.GetUnreadThreads(ctx); terr != nil {
+		log.Printf("sync threads (%s): %v", rt.creds.TeamID, terr)
+	} else {
+		_ = d.store.ReplaceUnreadThreads(rt.creds.TeamID, threads)
+	}
 }
 
 func (d *Daemon) setAuthError(teamID, msg string) {
@@ -398,10 +405,19 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 		}
 
 		selfID := d.selfUserID(ev.TeamID)
+		isThreadOnly := ev.Message.ThreadTS != "" && ev.Message.ThreadTS != ev.TS && ev.Message.Subtype != "thread_broadcast"
 		if ev.UserID != "" && ev.UserID != selfID {
 			isMention := containsMention(ev.Message.Text, selfID)
-			_ = d.store.IncrementUnread(ev.TeamID, ev.ChannelID, ev.TS, isMention)
-			d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
+			if isThreadOnly {
+				// Thread-only replies do not mark the parent channel unread — track them as unread threads instead.
+				if isMention || d.store.UserParticipatesInThread(ev.TeamID, ev.ChannelID, ev.Message.ThreadTS, selfID) {
+					_ = d.store.IncrementUnreadThread(ev.TeamID, ev.ChannelID, ev.Message.ThreadTS, ev.TS, ev.Message.Text, isMention)
+					d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
+				}
+			} else {
+				_ = d.store.IncrementUnread(ev.TeamID, ev.ChannelID, ev.TS, isMention)
+				d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
+			}
 		}
 		d.rpcServer.Broadcast(rpc.Event{
 			Type:      "message",
@@ -445,6 +461,10 @@ func (d *Daemon) onSlackEvent(ev slack.StreamEvent) {
 
 	case "marked":
 		_ = d.store.MarkChannelRead(ev.TeamID, ev.ChannelID, ev.TS)
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
+
+	case "thread_marked":
+		_ = d.store.MarkThreadRead(ev.TeamID, ev.ChannelID, ev.ThreadTS, ev.TS)
 		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ev.TeamID, ChannelID: ev.ChannelID})
 
 	case "typing":
@@ -921,6 +941,35 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		_ = d.store.UpdateReaction(ch.TeamID, ch.ID, p.TS, strings.Trim(p.Emoji, ":"), rt.creds.UserID, !p.Remove)
 		d.rpcServer.Broadcast(rpc.Event{Type: "reaction", TeamID: ch.TeamID, ChannelID: ch.ID, TS: p.TS})
+		return map[string]bool{"ok": true}, nil
+
+	case "unread_threads":
+		var p rpc.InboxParams
+		_ = json.Unmarshal(raw, &p)
+		return d.store.ListUnreadThreads(p.TeamID, p.IncludeMuted)
+
+	case "mark_thread_read":
+		var p rpc.MarkThreadReadParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		ch, err := d.store.ResolveChannel(p.TeamID, p.Channel)
+		if err != nil {
+			return nil, err
+		}
+		rt, err := d.getRuntime(ch.TeamID)
+		if err != nil {
+			return nil, err
+		}
+		readTS := p.TS
+		if readTS == "" {
+			readTS = p.ThreadTS
+		}
+		_ = d.store.MarkThreadRead(ch.TeamID, ch.ID, p.ThreadTS, readTS)
+		d.rpcServer.Broadcast(rpc.Event{Type: "inbox_changed", TeamID: ch.TeamID, ChannelID: ch.ID})
+		if err := rt.client.MarkThreadRead(ctx, ch.ID, p.ThreadTS, readTS); err != nil {
+			return nil, err
+		}
 		return map[string]bool{"ok": true}, nil
 
 	case "mark_read":

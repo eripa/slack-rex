@@ -56,11 +56,16 @@ const (
 	modalSettings
 )
 
-// sidebarRow is either a non-selectable section header or a selectable channel entry.
+// sidebarRow is either a non-selectable section header or a selectable channel/thread entry.
 type sidebarRow struct {
 	section    string
 	sectionKey string
 	channel    *store.Channel
+	thread     *store.UnreadThread
+}
+
+func (r sidebarRow) isSelectable() bool {
+	return r.channel != nil || r.thread != nil
 }
 
 type navLocation struct {
@@ -74,16 +79,17 @@ type navLocation struct {
 // Tea messages for async RPC results & live daemon events.
 type (
 	bootstrapMsg struct {
-		status   rpc.StatusResult
-		cfg      config.Config
-		hasCfg   bool
-		channels []store.Channel
-		users    []store.User
-		presence map[string]string
-		emojis   []store.CustomEmoji
-		inbox    []store.InboxItem
-		drafts   []store.Draft
-		err      error
+		status        rpc.StatusResult
+		cfg           config.Config
+		hasCfg        bool
+		channels      []store.Channel
+		users         []store.User
+		presence      map[string]string
+		emojis        []store.CustomEmoji
+		inbox         []store.InboxItem
+		unreadThreads []store.UnreadThread
+		drafts        []store.Draft
+		err           error
 	}
 	presenceLoadedMsg struct {
 		presence map[string]string
@@ -238,6 +244,8 @@ type Model struct {
 	userByID          map[string]store.User
 	presenceByUser    map[string]string
 	inbox             []store.InboxItem
+	unreadThreads     []store.UnreadThread
+	unreadThreadByKey map[string]store.UnreadThread
 	draftsByKey       map[string]store.Draft
 	collapsedSections map[string]bool
 	sidebarFilter     textinput.Model
@@ -385,6 +393,7 @@ func NewModel(opts Options) *Model {
 		channelByID:        make(map[string]store.Channel),
 		userByID:           make(map[string]store.User),
 		presenceByUser:     make(map[string]string),
+		unreadThreadByKey:  make(map[string]store.UnreadThread),
 		draftsByKey:        make(map[string]store.Draft),
 		collapsedSections:  map[string]bool{"OLDER": true},
 		sidebarFilter:      sf,
@@ -505,21 +514,24 @@ func (m *Model) loadBootstrapCmd() tea.Cmd {
 		_ = m.client.Call(ctx, "emojis", rpc.UsersParams{TeamID: m.activeTeam}, &emojis)
 		var inbox []store.InboxItem
 		_ = m.client.Call(ctx, "inbox", rpc.InboxParams{TeamID: m.activeTeam}, &inbox)
+		var unreadThreads []store.UnreadThread
+		_ = m.client.Call(ctx, "unread_threads", rpc.InboxParams{TeamID: m.activeTeam}, &unreadThreads)
 		var drafts []store.Draft
 		_ = m.client.Call(ctx, "draft_list", rpc.ChannelsParams{TeamID: m.activeTeam}, &drafts)
 		cfg := config.DefaultConfig()
 		hasCfg := m.client.Call(ctx, "config_get", nil, &cfg) == nil
 
 		return bootstrapMsg{
-			status:   st,
-			cfg:      cfg,
-			hasCfg:   hasCfg,
-			channels: chans,
-			users:    users,
-			presence: presence,
-			emojis:   emojis,
-			inbox:    inbox,
-			drafts:   drafts,
+			status:        st,
+			cfg:           cfg,
+			hasCfg:        hasCfg,
+			channels:      chans,
+			users:         users,
+			presence:      presence,
+			emojis:        emojis,
+			inbox:         inbox,
+			unreadThreads: unreadThreads,
+			drafts:        drafts,
 		}
 	}
 }
@@ -666,23 +678,147 @@ func (m *Model) loadThreadCmd(teamID, channel, threadTS string, refresh bool) te
 func (m *Model) selectableSidebarCount() int {
 	n := 0
 	for _, r := range m.sidebarRows {
-		if r.channel != nil {
+		if r.isSelectable() {
 			n++
 		}
 	}
 	return n
 }
 
-func (m *Model) selectedSidebarChannel() *store.Channel {
+func (m *Model) selectedSidebarRow() *sidebarRow {
 	cur := 0
-	for _, r := range m.sidebarRows {
-		if r.channel == nil {
+	for i := range m.sidebarRows {
+		if !m.sidebarRows[i].isSelectable() {
 			continue
 		}
 		if cur == m.sidebarIdx {
-			return r.channel
+			return &m.sidebarRows[i]
 		}
 		cur++
+	}
+	return nil
+}
+
+func (m *Model) selectedSidebarChannel() *store.Channel {
+	row := m.selectedSidebarRow()
+	if row == nil {
+		return nil
+	}
+	if row.channel != nil {
+		return row.channel
+	}
+	if row.thread != nil {
+		if ch, ok := m.channelByID[row.thread.ChannelID]; ok {
+			return &ch
+		}
+		return &store.Channel{
+			TeamID:      row.thread.TeamID,
+			ID:          row.thread.ChannelID,
+			DisplayName: row.thread.ChannelName,
+			Kind:        row.thread.ChannelKind,
+		}
+	}
+	return nil
+}
+
+func (m *Model) markThreadReadCmd(th store.UnreadThread) tea.Cmd {
+	key := th.TeamID + "/" + th.ChannelID + "/" + th.ThreadTS
+	if m.unreadThreadByKey != nil {
+		delete(m.unreadThreadByKey, key)
+	}
+	filtered := m.unreadThreads[:0]
+	for _, existing := range m.unreadThreads {
+		if existing.TeamID == th.TeamID && existing.ChannelID == th.ChannelID && existing.ThreadTS == th.ThreadTS {
+			continue
+		}
+		filtered = append(filtered, existing)
+	}
+	m.unreadThreads = filtered
+	m.rebuildSidebarRows()
+	m.msgCacheRev++
+	label := th.ChannelName
+	if label == "" {
+		label = "#" + th.ChannelID
+	}
+	statusCmd := m.setStatus("Marked thread in " + label + " read")
+	if m.client == nil {
+		return statusCmd
+	}
+	readTS := th.LatestReply
+	if readTS == "" {
+		readTS = th.ThreadTS
+	}
+	return tea.Batch(statusCmd, func() tea.Msg {
+		err := m.client.Call(m.ctx, "mark_thread_read", rpc.MarkThreadReadParams{
+			TeamID:   th.TeamID,
+			Channel:  th.ChannelID,
+			ThreadTS: th.ThreadTS,
+			TS:       readTS,
+		}, nil)
+		return actionResultMsg{status: "Marked thread in " + label + " read", err: err, reInbox: true}
+	})
+}
+
+func (m *Model) openUnreadThread(th store.UnreadThread) tea.Cmd {
+	ch, ok := m.channelByID[th.ChannelID]
+	if !ok {
+		ch = store.Channel{
+			TeamID:      th.TeamID,
+			ID:          th.ChannelID,
+			TeamName:    th.TeamName,
+			DisplayName: th.ChannelName,
+			Kind:        th.ChannelKind,
+		}
+	}
+	if m.activeChan == nil || m.activeChan.ID != ch.ID || !m.threadOpen || m.threadTS != th.ThreadTS {
+		m.pushNavHistory()
+		m.timelineScroll = -1
+		m.timelineManualScroll = false
+	}
+	m.activeChan = &ch
+	m.threadOpen = true
+	m.threadTS = th.ThreadTS
+	m.threadScroll = -1
+	m.threadManualScroll = false
+	m.setFocus(focusThread)
+	m.resizeComposer()
+	markCmd := m.markThreadReadCmd(th)
+	if m.client == nil {
+		return markCmd
+	}
+	return tea.Batch(
+		m.loadMessagesCmd(ch.TeamID, ch.ID, false),
+		m.loadThreadCmd(ch.TeamID, ch.ID, th.ThreadTS, true),
+		markCmd,
+	)
+}
+
+func (m *Model) activateSelectedSidebarRow() tea.Cmd {
+	row := m.selectedSidebarRow()
+	if row == nil {
+		return nil
+	}
+	if row.thread != nil {
+		return m.openUnreadThread(*row.thread)
+	}
+	if row.channel != nil {
+		ch := *row.channel
+		if m.activeChan == nil || m.activeChan.ID != ch.ID {
+			m.pushNavHistory()
+			m.timelineScroll = -1
+			m.timelineManualScroll = false
+		}
+		m.activeChan = &ch
+		m.threadOpen = false
+		m.threadTS = ""
+		m.threadScroll = -1
+		m.threadManualScroll = false
+		m.setFocus(focusTimeline)
+		m.resizeComposer()
+		if m.client == nil {
+			return nil
+		}
+		return m.loadMessagesCmd(ch.TeamID, ch.ID, false)
 	}
 	return nil
 }
@@ -706,6 +842,11 @@ func (m *Model) unreadChannelCount() int {
 	for _, c := range m.channels {
 		_, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]
 		if (!c.IsMuted && (c.UnreadCount > 0 || c.MentionCount > 0)) || hasDraft {
+			n++
+		}
+	}
+	for _, th := range m.unreadThreads {
+		if !th.IsMuted && (th.UnreadCount > 0 || th.MentionCount > 0) {
 			n++
 		}
 	}
@@ -851,6 +992,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.emojiCatalog = BuildEmojiCatalog(msg.emojis)
 		m.inbox = msg.inbox
+		m.unreadThreads = msg.unreadThreads
+		m.unreadThreadByKey = make(map[string]store.UnreadThread, len(msg.unreadThreads))
+		for _, th := range msg.unreadThreads {
+			m.unreadThreadByKey[th.TeamID+"/"+th.ChannelID+"/"+th.ThreadTS] = th
+		}
 		m.draftsByKey = make(map[string]store.Draft, len(msg.drafts))
 		for _, d := range msg.drafts {
 			m.draftsByKey[d.TeamID+"/"+d.ChannelID+"/"+d.ThreadTS] = d
@@ -911,6 +1057,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.msgIdx = 0
 			m.timelineScroll = -1
 			m.timelineManualScroll = false
+		} else if m.threadOpen && m.threadTS != "" {
+			// Highlight the parent message of the open thread if it's in the loaded timeline.
+			found := false
+			for i, item := range m.messages {
+				if item.TS == m.threadTS {
+					m.msgIdx = i
+					found = true
+					break
+				}
+			}
+			if !found && (wasAtBottom || m.msgIdx >= len(m.messages)) {
+				m.msgIdx = len(m.messages) - 1
+				m.timelineScroll = -1
+				m.timelineManualScroll = false
+			}
 		} else if wasAtBottom || m.msgIdx >= len(m.messages) {
 			m.msgIdx = len(m.messages) - 1
 			m.timelineScroll = -1
@@ -1323,22 +1484,10 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			m.sidebarFiltering = false
 			m.sidebarFilter.Blur()
 			m.sidebarIdx = idx
-			if sel := m.selectedSidebarChannel(); sel != nil {
-				ch := *sel
-				if m.activeChan == nil || m.activeChan.ID != ch.ID {
-					m.pushNavHistory()
-					m.timelineScroll = -1
-					m.timelineManualScroll = false
-				}
-				m.activeChan = &ch
-				m.threadOpen = false
-				m.threadTS = ""
-				m.threadScroll = -1
-				m.threadManualScroll = false
-				m.setFocus(focusTimeline)
-				m.resizeComposer()
-				return m, m.loadMessagesCmd(ch.TeamID, ch.ID, false)
+			if cmd := m.activateSelectedSidebarRow(); cmd != nil {
+				return m, cmd
 			}
+			return m, nil
 		}
 		m.setFocus(focusSidebar)
 		return m, nil
@@ -1410,7 +1559,12 @@ func (m *Model) openThreadForMessage(sel store.Message) (tea.Model, tea.Cmd) {
 	m.threadScroll = -1
 	m.setFocus(focusThread)
 	m.resizeComposer()
-	return m, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, tts, true)
+	var cmds []tea.Cmd
+	cmds = append(cmds, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, tts, true))
+	if th, ok := m.unreadThreadByKey[m.activeChan.TeamID+"/"+m.activeChan.ID+"/"+tts]; ok {
+		cmds = append(cmds, m.markThreadReadCmd(th))
+	}
+	return m, tea.Batch(cmds...)
 }
 
 func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
@@ -1637,21 +1791,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "enter":
 			m.sidebarFiltering = false
 			m.sidebarFilter.Blur()
-			if sel := m.selectedSidebarChannel(); sel != nil {
-				ch := *sel
-				if m.activeChan == nil || m.activeChan.ID != ch.ID {
-					m.pushNavHistory()
-					m.timelineScroll = -1
-				}
-				m.activeChan = &ch
-				m.threadOpen = false
-				m.threadTS = ""
-				m.threadScroll = -1
-				m.setFocus(focusTimeline)
-				m.resizeComposer()
-				return m, m.loadMessagesCmd(ch.TeamID, ch.ID, false)
-			}
-			return m, nil
+			return m, m.activateSelectedSidebarRow()
 		}
 		var cmd tea.Cmd
 		m.sidebarFilter, cmd = m.sidebarFilter.Update(msg)
@@ -1781,6 +1921,16 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.loadBootstrapCmd()
 	case "m":
+		if m.focus == focusSidebar {
+			if row := m.selectedSidebarRow(); row != nil && row.thread != nil {
+				return m, m.markThreadReadCmd(*row.thread)
+			}
+		}
+		if m.focus == focusThread && m.threadOpen && m.activeChan != nil && m.threadTS != "" {
+			if th, ok := m.unreadThreadByKey[m.activeChan.TeamID+"/"+m.activeChan.ID+"/"+m.threadTS]; ok {
+				return m, m.markThreadReadCmd(th)
+			}
+		}
 		var target *store.Channel
 		if m.focus == focusSidebar {
 			target = m.selectedSidebarChannel()
@@ -1890,19 +2040,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "z", " ", "space":
 			m.toggleSidebarSection(m.selectedSidebarSectionKey())
 		case "enter", "l", "right":
-			if sel := m.selectedSidebarChannel(); sel != nil {
-				ch := *sel
-				if m.activeChan == nil || m.activeChan.ID != ch.ID {
-					m.pushNavHistory()
-					m.timelineScroll = -1
-				}
-				m.activeChan = &ch
-				m.threadOpen = false
-				m.threadTS = ""
-				m.threadScroll = -1
-				m.setFocus(focusTimeline)
-				return m, m.loadMessagesCmd(ch.TeamID, ch.ID, false)
-			}
+			return m, m.activateSelectedSidebarRow()
 		}
 
 	case focusTimeline, focusThread:
@@ -1962,7 +2100,12 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 			m.threadScroll = -1
 			m.setFocus(focusThread)
 			m.resizeComposer()
-			return m, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, tts, true)
+			var cmds []tea.Cmd
+			cmds = append(cmds, m.loadThreadCmd(m.activeChan.TeamID, m.activeChan.ID, tts, true))
+			if th, ok := m.unreadThreadByKey[m.activeChan.TeamID+"/"+m.activeChan.ID+"/"+tts]; ok {
+				cmds = append(cmds, m.markThreadReadCmd(th))
+			}
+			return m, tea.Batch(cmds...)
 		}
 	case "+":
 		if m.selectedMessage() != nil {
@@ -3186,7 +3329,15 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 				if msg.ReplyCount > 1 {
 					label = "replies"
 				}
-				msgBuf.WriteString("\n" + m.styles.threadHint.Render(fmt.Sprintf("↳ 🧵 %d %s  (press t)", msg.ReplyCount, label)))
+				if th, ok := m.unreadThreadByKey[msg.TeamID+"/"+msg.ChannelID+"/"+msg.TS]; ok && (th.UnreadCount > 0 || th.MentionCount > 0) {
+					unreadBadge := fmt.Sprintf("● %d new", max(th.UnreadCount, th.MentionCount))
+					if th.MentionCount > 0 {
+						unreadBadge = fmt.Sprintf("● @%d new", th.MentionCount)
+					}
+					msgBuf.WriteString("\n" + m.styles.itemMention.Render(fmt.Sprintf("↳ 🧵 %d %s · %s  (press t)", msg.ReplyCount, label, unreadBadge)))
+				} else {
+					msgBuf.WriteString("\n" + m.styles.threadHint.Render(fmt.Sprintf("↳ 🧵 %d %s  (press t)", msg.ReplyCount, label)))
+				}
 			}
 
 			entries = append(entries, renderedEntry{

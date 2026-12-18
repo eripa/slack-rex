@@ -19,9 +19,10 @@ import (
 // StreamEvent represents a normalized real-time Slack event delivered by the WebSocket.
 type StreamEvent struct {
 	TeamID    string         `json:"team_id"`
-	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction_added | reaction_removed | marked | typing | presence_change | connected | auth_error
+	Type      string         `json:"type"` // message | message_changed | message_deleted | reaction_added | reaction_removed | marked | thread_marked | typing | presence_change | connected | auth_error
 	ChannelID string         `json:"channel_id,omitempty"`
 	TS        string         `json:"ts,omitempty"`
+	ThreadTS  string         `json:"thread_ts,omitempty"`
 	UserID    string         `json:"user_id,omitempty"`
 	Users     []string       `json:"users,omitempty"`
 	Presence  string         `json:"presence,omitempty"`
@@ -236,6 +237,11 @@ func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 			Channel string `json:"channel"`
 			TS      string `json:"ts"`
 		} `json:"item"`
+		Subscription *struct {
+			Channel  string `json:"channel"`
+			ThreadTS string `json:"thread_ts"`
+			LastRead string `json:"last_read"`
+		} `json:"subscription"`
 		Files       []store.FileAttachment `json:"files"`
 		Attachments []store.Attachment     `json:"attachments"`
 		Blocks      []json.RawMessage      `json:"blocks"`
@@ -340,6 +346,31 @@ func (s *Stream) handleRawFrame(ctx context.Context, payload []byte) {
 			ChannelID: envelope.Channel,
 			TS:        envelope.TS,
 		})
+
+	case "thread_marked":
+		chID := envelope.Channel
+		threadTS := envelope.ThreadTS
+		readTS := envelope.TS
+		if envelope.Subscription != nil {
+			if chID == "" {
+				chID = envelope.Subscription.Channel
+			}
+			if threadTS == "" {
+				threadTS = envelope.Subscription.ThreadTS
+			}
+			if readTS == "" {
+				readTS = envelope.Subscription.LastRead
+			}
+		}
+		if chID != "" && threadTS != "" {
+			s.emit(StreamEvent{
+				TeamID:    teamID,
+				Type:      "thread_marked",
+				ChannelID: chID,
+				ThreadTS:  threadTS,
+				TS:        readTS,
+			})
+		}
 
 	case "user_typing":
 		s.emit(StreamEvent{

@@ -726,3 +726,75 @@ func TestSidebarNaturalViewportScroll(t *testing.T) {
 		t.Fatalf("expected sidebarScroll to move up once cursor passed top edge (got %d vs %d)", m.sidebarScroll, bottomScroll)
 	}
 }
+
+func TestAgnosticUnreadFeedThreadsAndChannels(t *testing.T) {
+	m := NewModel(Options{SocketPath: "test"})
+	m.client = nil // unit test without live socket
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	m.unreadsOnly = true
+	m.focus = focusSidebar
+
+	chEng := store.Channel{TeamID: "T1", ID: "C1", DisplayName: "#engineering", Kind: "channel", UnreadCount: 1, LatestTS: "1700001000.000100"}
+	chOps := store.Channel{TeamID: "T1", ID: "C2", DisplayName: "#ops", Kind: "channel", LatestTS: "1700000500.000100"}
+	dmAlice := store.Channel{TeamID: "T1", ID: "D1", DisplayName: "@Alice", Kind: "dm", UnreadCount: 2, LatestTS: "1700003000.000100"}
+	m.channels = []store.Channel{chEng, chOps, dmAlice}
+	m.channelByID = map[string]store.Channel{"C1": chEng, "C2": chOps, "D1": dmAlice}
+
+	thMention := store.UnreadThread{
+		TeamID: "T1", ChannelID: "C2", ChannelName: "#ops", ChannelKind: "channel",
+		ThreadTS: "1700000100.000100", LatestReply: "1700004000.000100",
+		UnreadCount: 2, MentionCount: 1, RootText: "Rollback plan for worker",
+	}
+	thNormal := store.UnreadThread{
+		TeamID: "T1", ChannelID: "C1", ChannelName: "#engineering", ChannelKind: "channel",
+		ThreadTS: "1700000200.000100", LatestReply: "1700002000.000100",
+		UnreadCount: 3, RootText: "Database migration timing",
+	}
+	m.unreadThreads = []store.UnreadThread{thMention, thNormal}
+	m.unreadThreadByKey = map[string]store.UnreadThread{
+		"T1/C2/1700000100.000100": thMention,
+		"T1/C1/1700000200.000100": thNormal,
+	}
+	m.activeChan = &chEng
+	m.messages = []store.Message{
+		{TeamID: "T1", ChannelID: "C1", TS: "1700000200.000100", ThreadTS: "1700000200.000100", AuthorName: "Bob", Text: "Database migration timing", ReplyCount: 4},
+	}
+	m.rebuildSidebarRows()
+
+	// Total unread feed count: 2 unread channels/DMs + 2 unread threads = 4.
+	if got := m.selectableSidebarCount(); got != 4 {
+		t.Fatalf("expected 4 items in agnostic Unreads feed, got %d", got)
+	}
+	if got := m.unreadChannelCount(); got != 4 {
+		t.Fatalf("expected unread badge count 4, got %d", got)
+	}
+
+	plain := ansi.Strip(m.View().Content)
+	if !strings.Contains(plain, "🧵") || !strings.Contains(plain, "UNREADS") || !strings.Contains(plain, "MENTIONS") {
+		t.Fatalf("expected agnostic MENTIONS + UNREADS feed with thread icon:\n%s", plain)
+	}
+	if !strings.Contains(plain, "● 3 new") {
+		t.Fatalf("expected inline unread thread highlight on parent message in timeline:\n%s", plain)
+	}
+
+	// Row 0 is the mention thread (thMention). Pressing Enter opens C2 AND jumps straight into the thread!
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if m.activeChan == nil || m.activeChan.ID != "C2" {
+		t.Fatalf("expected Enter on unread thread to switch to parent channel C2, got %+v", m.activeChan)
+	}
+	if !m.threadOpen || m.threadTS != "1700000100.000100" || m.focus != focusThread {
+		t.Fatalf("expected Enter on unread thread to open & focus thread drawer, got open=%v ts=%q focus=%v", m.threadOpen, m.threadTS, m.focus)
+	}
+	if got := len(m.unreadThreads); got != 1 {
+		t.Fatalf("expected opening unread thread to mark it read (1 remaining), got %d", got)
+	}
+
+	// Next, focus sidebar, select remaining unread thread (thNormal), and press 'm' to mark it read without opening.
+	m.setFocus(focusSidebar)
+	// Order in UNREADS by recency: dmAlice (3000) -> thNormal (2000) -> chEng (1000).
+	m.sidebarIdx = 1
+	m.Update(tea.KeyPressMsg{Code: 'm', Text: "m"})
+	if got := len(m.unreadThreads); got != 0 {
+		t.Fatalf("expected 'm' on unread thread in sidebar to mark it read (0 remaining), got %d", got)
+	}
+}

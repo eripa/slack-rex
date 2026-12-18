@@ -168,6 +168,25 @@ type CustomEmoji struct {
 	AliasFor string `json:"alias_for,omitempty"`
 }
 
+// UnreadThread tracks a subscribed Slack thread with unread replies or mentions.
+type UnreadThread struct {
+	TeamID       string `json:"team_id"`
+	TeamName     string `json:"team_name,omitempty"`
+	ChannelID    string `json:"channel_id"`
+	ChannelName  string `json:"channel_name,omitempty"`
+	ChannelKind  string `json:"channel_kind,omitempty"`
+	ThreadTS     string `json:"thread_ts"`
+	LastRead     string `json:"last_read,omitempty"`
+	LatestReply  string `json:"latest_reply,omitempty"`
+	UnreadCount  int    `json:"unread_count"`
+	MentionCount int    `json:"mention_count"`
+	RootUserID   string `json:"root_user_id,omitempty"`
+	RootText     string `json:"root_text,omitempty"`
+	LatestText   string `json:"latest_text,omitempty"`
+	IsMuted      bool   `json:"is_muted,omitempty"`
+	UpdatedAt    int64  `json:"updated_at"`
+}
+
 // InboxItem is a prioritized unread/attention entry returned for Rex pickers and OSC 7501.
 type InboxItem struct {
 	TeamID       string `json:"team_id"`
@@ -295,6 +314,20 @@ func (s *Store) migrate() error {
 			created_at INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL DEFAULT 0,
 			UNIQUE(team_id, channel_id, thread_ts)
+		);`,
+		`CREATE TABLE IF NOT EXISTS unread_threads (
+			team_id       TEXT NOT NULL,
+			channel_id    TEXT NOT NULL,
+			thread_ts     TEXT NOT NULL,
+			last_read     TEXT NOT NULL DEFAULT '',
+			latest_reply  TEXT NOT NULL DEFAULT '',
+			unread_count  INTEGER NOT NULL DEFAULT 0,
+			mention_count INTEGER NOT NULL DEFAULT 0,
+			root_user_id  TEXT NOT NULL DEFAULT '',
+			root_text     TEXT NOT NULL DEFAULT '',
+			latest_text   TEXT NOT NULL DEFAULT '',
+			updated_at    INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (team_id, channel_id, thread_ts)
 		);`,
 		`CREATE TABLE IF NOT EXISTS emojis (
 			team_id   TEXT NOT NULL,
@@ -1199,7 +1232,183 @@ func (s *Store) ListEmojis(teamID string) ([]CustomEmoji, error) {
 	return out, rows.Err()
 }
 
-// Inbox returns prioritized items needing attention: mentions > unread DMs > staged drafts > unread channels.
+// ReplaceUnreadThreads atomically refreshes a workspace's unread threads from Slack's Threads view.
+func (s *Store) ReplaceUnreadThreads(teamID string, threads []UnreadThread) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DELETE FROM unread_threads WHERE team_id = ?`, teamID); err != nil {
+		return err
+	}
+	stmt, err := tx.Prepare(`
+		INSERT INTO unread_threads(team_id, channel_id, thread_ts, last_read, latest_reply, unread_count, mention_count, root_user_id, root_text, latest_text, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(team_id, channel_id, thread_ts) DO UPDATE SET
+			last_read=CASE WHEN excluded.last_read != '' THEN excluded.last_read ELSE unread_threads.last_read END,
+			latest_reply=CASE WHEN excluded.latest_reply > unread_threads.latest_reply THEN excluded.latest_reply ELSE unread_threads.latest_reply END,
+			unread_count=excluded.unread_count,
+			mention_count=excluded.mention_count,
+			root_user_id=CASE WHEN excluded.root_user_id != '' THEN excluded.root_user_id ELSE unread_threads.root_user_id END,
+			root_text=CASE WHEN excluded.root_text != '' THEN excluded.root_text ELSE unread_threads.root_text END,
+			latest_text=CASE WHEN excluded.latest_text != '' THEN excluded.latest_text ELSE unread_threads.latest_text END,
+			updated_at=excluded.updated_at
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	now := time.Now().Unix()
+	for _, t := range threads {
+		if t.ChannelID == "" || t.ThreadTS == "" {
+			continue
+		}
+		if t.UnreadCount <= 0 && t.MentionCount <= 0 {
+			continue
+		}
+		tid := t.TeamID
+		if tid == "" {
+			tid = teamID
+		}
+		if _, err := stmt.Exec(tid, t.ChannelID, t.ThreadTS, t.LastRead, t.LatestReply, t.UnreadCount, t.MentionCount, t.RootUserID, t.RootText, t.LatestText, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// IncrementUnreadThread records a live unread thread reply (and updates the parent message's reply counters).
+func (s *Store) IncrementUnreadThread(teamID, channelID, threadTS, replyTS, replyText string, isMention bool) error {
+	if teamID == "" || channelID == "" || threadTS == "" {
+		return nil
+	}
+	var rootUser, rootText string
+	_ = s.db.QueryRow(`SELECT user_id, text FROM messages WHERE team_id = ? AND channel_id = ? AND ts = ?`, teamID, channelID, threadTS).Scan(&rootUser, &rootText)
+
+	_, _ = s.db.Exec(`
+		UPDATE messages
+		SET reply_count = reply_count + 1,
+		    latest_reply = CASE WHEN ? > latest_reply THEN ? ELSE latest_reply END
+		WHERE team_id = ? AND channel_id = ? AND ts = ?
+	`, replyTS, replyTS, teamID, channelID, threadTS)
+
+	mentionInc := 0
+	if isMention {
+		mentionInc = 1
+	}
+	now := time.Now().Unix()
+	_, err := s.db.Exec(`
+		INSERT INTO unread_threads(team_id, channel_id, thread_ts, latest_reply, unread_count, mention_count, root_user_id, root_text, latest_text, updated_at)
+		VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+		ON CONFLICT(team_id, channel_id, thread_ts) DO UPDATE SET
+			latest_reply = CASE WHEN excluded.latest_reply > unread_threads.latest_reply THEN excluded.latest_reply ELSE unread_threads.latest_reply END,
+			unread_count = unread_threads.unread_count + 1,
+			mention_count = unread_threads.mention_count + excluded.mention_count,
+			root_user_id = CASE WHEN unread_threads.root_user_id = '' THEN excluded.root_user_id ELSE unread_threads.root_user_id END,
+			root_text = CASE WHEN unread_threads.root_text = '' THEN excluded.root_text ELSE unread_threads.root_text END,
+			latest_text = CASE WHEN excluded.latest_text != '' THEN excluded.latest_text ELSE unread_threads.latest_text END,
+			updated_at = excluded.updated_at
+	`, teamID, channelID, threadTS, replyTS, mentionInc, rootUser, rootText, replyText, now)
+	return err
+}
+
+// MarkThreadRead clears unread/mention counts for a thread.
+func (s *Store) MarkThreadRead(teamID, channelID, threadTS, readTS string) error {
+	_, err := s.db.Exec(`
+		DELETE FROM unread_threads
+		WHERE team_id = ? AND channel_id = ? AND thread_ts = ?
+	`, teamID, channelID, threadTS)
+	return err
+}
+
+// UserParticipatesInThread reports whether userID authored the thread root, replied in it,
+// or already has an active unread_threads subscription row for it.
+func (s *Store) UserParticipatesInThread(teamID, channelID, threadTS, userID string) bool {
+	if teamID == "" || channelID == "" || threadTS == "" {
+		return false
+	}
+	var exists int
+	if err := s.db.QueryRow(`SELECT 1 FROM unread_threads WHERE team_id = ? AND channel_id = ? AND thread_ts = ? LIMIT 1`, teamID, channelID, threadTS).Scan(&exists); err == nil && exists == 1 {
+		return true
+	}
+	if userID == "" {
+		return false
+	}
+	if err := s.db.QueryRow(`
+		SELECT 1 FROM messages
+		WHERE team_id = ? AND channel_id = ? AND (ts = ? OR thread_ts = ?) AND user_id = ?
+		LIMIT 1
+	`, teamID, channelID, threadTS, threadTS, userID).Scan(&exists); err == nil && exists == 1 {
+		return true
+	}
+	return false
+}
+
+// ListUnreadThreads returns unread subscribed threads hydrated with channel display names.
+func (s *Store) ListUnreadThreads(teamID string, includeMuted bool) ([]UnreadThread, error) {
+	chans, err := s.ListChannels(teamID)
+	if err != nil {
+		return nil, err
+	}
+	chanByKey := make(map[string]Channel, len(chans))
+	for _, c := range chans {
+		chanByKey[c.TeamID+"/"+c.ID] = c
+	}
+
+	query := `
+		SELECT team_id, channel_id, thread_ts, last_read, latest_reply,
+		       unread_count, mention_count, root_user_id, root_text, latest_text, updated_at
+		FROM unread_threads
+		WHERE (unread_count > 0 OR mention_count > 0)
+	`
+	var args []any
+	if teamID != "" {
+		query += ` AND team_id = ?`
+		args = append(args, teamID)
+	}
+	query += ` ORDER BY mention_count DESC, latest_reply DESC, thread_ts DESC`
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []UnreadThread
+	for rows.Next() {
+		var t UnreadThread
+		if err := rows.Scan(
+			&t.TeamID, &t.ChannelID, &t.ThreadTS, &t.LastRead, &t.LatestReply,
+			&t.UnreadCount, &t.MentionCount, &t.RootUserID, &t.RootText, &t.LatestText, &t.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if ch, ok := chanByKey[t.TeamID+"/"+t.ChannelID]; ok {
+			t.TeamName = ch.TeamName
+			t.ChannelName = ch.DisplayName
+			t.ChannelKind = ch.Kind
+			t.IsMuted = ch.IsMuted
+		} else {
+			t.ChannelName = "#" + t.ChannelID
+		}
+		if t.IsMuted && !includeMuted {
+			continue
+		}
+		if strings.TrimSpace(t.RootText) == "" {
+			var rt string
+			if err := s.db.QueryRow(`SELECT text FROM messages WHERE team_id = ? AND channel_id = ? AND ts = ?`, t.TeamID, t.ChannelID, t.ThreadTS).Scan(&rt); err == nil && rt != "" {
+				t.RootText = rt
+			}
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// Inbox returns prioritized items needing attention: mentions > unread DMs > staged drafts > unread channels & threads.
 func (s *Store) Inbox(teamID string, includeMuted bool) ([]InboxItem, error) {
 	chans, err := s.ListChannels(teamID)
 	if err != nil {
@@ -1265,6 +1474,40 @@ func (s *Store) Inbox(teamID string, includeMuted bool) ([]InboxItem, error) {
 			DraftText:    d.Text,
 			IsMuted:      c.IsMuted,
 		})
+	}
+
+	// Include unread subscribed threads in Inbox so Rex pills and pickers surface them too.
+	if threads, terr := s.ListUnreadThreads(teamID, includeMuted); terr == nil {
+		for _, th := range threads {
+			priority := "unread"
+			if th.MentionCount > 0 {
+				priority = "mention"
+			} else if th.ChannelKind == "dm" || th.ChannelKind == "mpim" {
+				priority = "dm"
+			}
+			preview := singleLinePreview(th.LatestText, 120)
+			if preview == "" {
+				preview = singleLinePreview(th.RootText, 120)
+			}
+			latest := th.LatestReply
+			if latest == "" {
+				latest = th.ThreadTS
+			}
+			items = append(items, InboxItem{
+				TeamID:       th.TeamID,
+				TeamName:     th.TeamName,
+				ChannelID:    th.ChannelID,
+				ChannelName:  "🧵 " + th.ChannelName,
+				Kind:         "thread",
+				Priority:     priority,
+				UnreadCount:  th.UnreadCount,
+				MentionCount: th.MentionCount,
+				LatestTS:     latest,
+				ThreadTS:     th.ThreadTS,
+				Preview:      preview,
+				IsMuted:      th.IsMuted,
+			})
+		}
 	}
 
 	rank := map[string]int{"mention": 0, "dm": 1, "draft": 2, "unread": 3}

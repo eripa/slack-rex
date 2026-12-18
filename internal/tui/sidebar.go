@@ -75,6 +75,23 @@ func matchesSidebarFilter(c store.Channel, query string) bool {
 	return false
 }
 
+func matchesThreadFilter(th store.UnreadThread, query string) bool {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return true
+	}
+	for _, field := range []string{th.ChannelName, th.RootText, th.LatestText} {
+		hay := strings.ToLower(field)
+		if hay == "" {
+			continue
+		}
+		if strings.Contains(hay, q) || isFuzzySubsequence(hay, q) {
+			return true
+		}
+	}
+	return false
+}
+
 func isFuzzySubsequence(hay, needle string) bool {
 	if needle == "" {
 		return true
@@ -92,17 +109,25 @@ func isFuzzySubsequence(hay, needle string) bool {
 	return false
 }
 
-// rebuildSidebarRows builds organized, collapsible sidebar sections honoring live filtering,
-// unreadsOnly mode, online presence sorting, and separation of human DMs from bot/app DMs.
+// rebuildSidebarRows builds an agnostic Unreads feed (channels, DMs, and threads unified by recency)
+// as well as organized collapsible All-view sections with online presence sorting and recency trimming.
 func (m *Model) rebuildSidebarRows() {
 	query := strings.TrimSpace(m.sidebarFilter.Value())
 	filtering := query != ""
 
-	var mentions, unreadDMs, drafts, unreadChans []store.Channel
+	type feedItem struct {
+		latestTS string
+		channel  *store.Channel
+		thread   *store.UnreadThread
+	}
+
+	var mentionFeed, unreadFeed []feedItem
+	var drafts []store.Channel
 	var starred, allChans, humanDMs, groupDMs, appDMs, olderChans []store.Channel
 	now := time.Now()
 
-	for _, c := range m.channels {
+	for i := range m.channels {
+		c := m.channels[i]
 		// Muted channels stay completely hidden from the sidebar (manage/unmute in Settings).
 		if c.IsMuted {
 			continue
@@ -119,15 +144,14 @@ func (m *Model) rebuildSidebarRows() {
 			if !isUnread && !hasDraft {
 				continue
 			}
+			chCopy := c
 			switch {
 			case c.MentionCount > 0:
-				mentions = append(mentions, c)
-			case c.Kind == "dm" || c.Kind == "mpim":
-				unreadDMs = append(unreadDMs, c)
-			case hasDraft:
-				drafts = append(drafts, c)
+				mentionFeed = append(mentionFeed, feedItem{latestTS: c.LatestTS, channel: &chCopy})
+			case isUnread:
+				unreadFeed = append(unreadFeed, feedItem{latestTS: c.LatestTS, channel: &chCopy})
 			default:
-				unreadChans = append(unreadChans, c)
+				drafts = append(drafts, c)
 			}
 			continue
 		}
@@ -135,12 +159,13 @@ func (m *Model) rebuildSidebarRows() {
 		// All mode (or active live filter): clean Slack-style sections with recency trimming.
 		switch {
 		case !filtering && (isUnread || hasDraft):
+			chCopy := c
 			if c.MentionCount > 0 {
-				mentions = append(mentions, c)
-			} else if c.Kind == "dm" || c.Kind == "mpim" {
-				unreadDMs = append(unreadDMs, c)
+				mentionFeed = append(mentionFeed, feedItem{latestTS: c.LatestTS, channel: &chCopy})
+			} else if isUnread {
+				unreadFeed = append(unreadFeed, feedItem{latestTS: c.LatestTS, channel: &chCopy})
 			} else {
-				unreadChans = append(unreadChans, c)
+				drafts = append(drafts, c)
 			}
 		case !filtering && c.IsStarred:
 			starred = append(starred, c)
@@ -156,6 +181,63 @@ func (m *Model) rebuildSidebarRows() {
 			allChans = append(allChans, c)
 		}
 	}
+
+	// Merge unread subscribed threads agnostically into the same Mentions / Unreads feed!
+	for i := range m.unreadThreads {
+		th := m.unreadThreads[i]
+		if th.IsMuted || (th.UnreadCount <= 0 && th.MentionCount <= 0) {
+			continue
+		}
+		if ch, ok := m.channelByID[th.ChannelID]; ok && ch.IsMuted {
+			continue
+		}
+		if filtering && !matchesThreadFilter(th, query) {
+			continue
+		}
+		thCopy := th
+		latest := th.LatestReply
+		if latest == "" {
+			latest = th.ThreadTS
+		}
+		if th.MentionCount > 0 {
+			mentionFeed = append(mentionFeed, feedItem{latestTS: latest, thread: &thCopy})
+		} else {
+			unreadFeed = append(unreadFeed, feedItem{latestTS: latest, thread: &thCopy})
+		}
+	}
+
+	sortFeed := func(list []feedItem) {
+		sort.SliceStable(list, func(i, j int) bool {
+			if list[i].latestTS != list[j].latestTS {
+				return list[i].latestTS > list[j].latestTS
+			}
+			// Tie-break: DMs & threads ahead of plain channels, then alphabetical.
+			rank := func(it feedItem) int {
+				if it.thread != nil {
+					return 1
+				}
+				if it.channel != nil && (it.channel.Kind == "dm" || it.channel.Kind == "mpim") {
+					return 0
+				}
+				return 2
+			}
+			if rank(list[i]) != rank(list[j]) {
+				return rank(list[i]) < rank(list[j])
+			}
+			name := func(it feedItem) string {
+				if it.thread != nil {
+					return strings.ToLower(it.thread.ChannelName)
+				}
+				if it.channel != nil {
+					return strings.ToLower(it.channel.DisplayName)
+				}
+				return ""
+			}
+			return name(list[i]) < name(list[j])
+		})
+	}
+	sortFeed(mentionFeed)
+	sortFeed(unreadFeed)
 
 	// Sort channels alphabetically.
 	sort.SliceStable(allChans, func(i, j int) bool {
@@ -200,6 +282,23 @@ func (m *Model) rebuildSidebarRows() {
 	})
 
 	var rows []sidebarRow
+	appendFeedGroup := func(key, title string, list []feedItem) {
+		if len(list) == 0 {
+			return
+		}
+		collapsed := !filtering && m.collapsedSections[key]
+		header := "▾ " + title
+		if collapsed {
+			header = fmt.Sprintf("▸ %s (%d)", title, len(list))
+		}
+		rows = append(rows, sidebarRow{section: header, sectionKey: key})
+		if collapsed {
+			return
+		}
+		for _, it := range list {
+			rows = append(rows, sidebarRow{channel: it.channel, thread: it.thread, sectionKey: key})
+		}
+	}
 	appendGroup := func(key, title string, list []store.Channel, meta string) {
 		if len(list) == 0 {
 			return
@@ -235,14 +334,13 @@ func (m *Model) rebuildSidebarRows() {
 	}
 
 	if !filtering && m.unreadsOnly {
-		appendGroup("MENTIONS", "MENTIONS", mentions, "")
-		appendGroup("UNREAD_DMS", "UNREAD DMs", unreadDMs, "")
+		appendFeedGroup("MENTIONS", "MENTIONS", mentionFeed)
+		appendFeedGroup("UNREADS", "UNREADS", unreadFeed)
 		appendGroup("DRAFTS", "DRAFTS", drafts, "")
-		appendGroup("UNREAD_CHANNELS", "UNREAD CHANNELS", unreadChans, "")
 	} else {
-		appendGroup("MENTIONS", "MENTIONS", mentions, "")
-		appendGroup("UNREAD_DMS", "UNREAD DMs", unreadDMs, "")
-		appendGroup("UNREAD_CHANNELS", "UNREAD CHANNELS", unreadChans, "")
+		appendFeedGroup("MENTIONS", "MENTIONS", mentionFeed)
+		appendFeedGroup("UNREADS", "UNREADS", unreadFeed)
+		appendGroup("DRAFTS", "DRAFTS", drafts, "")
 		appendGroup("STARRED", "STARRED", starred, "")
 		appendGroup("CHANNELS", "CHANNELS", allChans, "")
 		appendGroup("DMS", "DIRECT MESSAGES", allDMs, dmMeta)
@@ -257,7 +355,7 @@ func (m *Model) rebuildSidebarRows() {
 func (m *Model) selectedSidebarSectionKey() string {
 	cur := 0
 	for _, r := range m.sidebarRows {
-		if r.channel == nil {
+		if !r.isSelectable() {
 			continue
 		}
 		if cur == m.sidebarIdx {
@@ -310,7 +408,7 @@ func (m *Model) keepSidebarCursorInView(start, maxRows int) {
 	curRow := -1
 	chanIdx := 0
 	for i, r := range m.sidebarRows {
-		if r.channel == nil {
+		if !r.isSelectable() {
 			continue
 		}
 		if chanIdx == m.sidebarIdx {
@@ -402,7 +500,7 @@ func (m *Model) renderSidebar(w, h int) string {
 		selRowIdx := 0
 		curChan := 0
 		for i, r := range m.sidebarRows {
-			if r.channel != nil {
+			if r.isSelectable() {
 				if curChan == m.sidebarIdx {
 					selRowIdx = i
 					break
@@ -431,7 +529,7 @@ func (m *Model) renderSidebar(w, h int) string {
 		if selRowIdx < m.sidebarScroll {
 			m.sidebarScroll = selRowIdx
 			// If a section header sits directly above the newly focused row, include it too.
-			if m.sidebarScroll > 0 && m.sidebarRows[m.sidebarScroll-1].channel == nil {
+			if m.sidebarScroll > 0 && !m.sidebarRows[m.sidebarScroll-1].isSelectable() {
 				m.sidebarScroll--
 			}
 		} else if selRowIdx >= m.sidebarScroll+maxRows {
@@ -451,7 +549,7 @@ func (m *Model) renderSidebar(w, h int) string {
 
 		chanCounter := 0
 		for i := 0; i < start; i++ {
-			if m.sidebarRows[i].channel != nil {
+			if m.sidebarRows[i].isSelectable() {
 				chanCounter++
 			}
 		}
@@ -459,7 +557,7 @@ func (m *Model) renderSidebar(w, h int) string {
 		for i := start; i < end; i++ {
 			row := m.sidebarRows[i]
 			screenY := 1 + len(lines) // top border (1) + lines emitted so far
-			if row.channel == nil {
+			if !row.isSelectable() {
 				if row.sectionKey != "" {
 					m.sidebarSectionHits[screenY] = row.sectionKey
 				}
@@ -467,25 +565,58 @@ func (m *Model) renderSidebar(w, h int) string {
 				continue
 			}
 
-			c := row.channel
 			isCursor := chanCounter == m.sidebarIdx
-			isActive := m.activeChan != nil && c.ID == m.activeChan.ID
 			m.sidebarHitY[screenY] = chanCounter
 			chanCounter++
 
-			badgeText := ""
+			var badgeText string
 			badgeStyle := m.styles.badgeUnread
-			if c.MentionCount > 0 {
-				badgeText = fmt.Sprintf("@%d", c.MentionCount)
-				badgeStyle = m.styles.badgeMention
-			} else if _, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]; hasDraft {
-				badgeText = "✎"
-				badgeStyle = m.styles.badgeDraft
-			} else if c.UnreadCount > 0 && !c.IsMuted {
-				badgeText = fmt.Sprintf("%d", c.UnreadCount)
-			}
+			var prefixPlain, prefixStyled, displayLabel string
+			var nameStyle lipgloss.Style
 
-			prefixPlain, prefixStyled, displayLabel := m.sidebarChannelPresentation(*c, isActive)
+			if row.thread != nil {
+				th := *row.thread
+				isActive := m.activeChan != nil && m.activeChan.ID == th.ChannelID && m.threadOpen && m.threadTS == th.ThreadTS
+				if th.MentionCount > 0 {
+					badgeText = fmt.Sprintf("@%d", th.MentionCount)
+					badgeStyle = m.styles.badgeMention
+				} else if th.UnreadCount > 0 {
+					badgeText = fmt.Sprintf("%d", th.UnreadCount)
+				}
+				prefixPlain, prefixStyled, displayLabel = m.sidebarThreadPresentation(th, isActive)
+				switch {
+				case isActive:
+					nameStyle = m.styles.itemActive
+				case th.MentionCount > 0:
+					nameStyle = m.styles.itemMention
+				default:
+					nameStyle = m.styles.itemUnread
+				}
+			} else {
+				c := row.channel
+				isActive := m.activeChan != nil && c.ID == m.activeChan.ID && !m.threadOpen
+				if c.MentionCount > 0 {
+					badgeText = fmt.Sprintf("@%d", c.MentionCount)
+					badgeStyle = m.styles.badgeMention
+				} else if _, hasDraft := m.draftsByKey[c.TeamID+"/"+c.ID+"/"]; hasDraft {
+					badgeText = "✎"
+					badgeStyle = m.styles.badgeDraft
+				} else if c.UnreadCount > 0 && !c.IsMuted {
+					badgeText = fmt.Sprintf("%d", c.UnreadCount)
+				}
+				prefixPlain, prefixStyled, displayLabel = m.sidebarChannelPresentation(*c, isActive)
+				nameStyle = m.styles.itemNormal
+				switch {
+				case isActive:
+					nameStyle = m.styles.itemActive
+				case c.MentionCount > 0 && !c.IsMuted:
+					nameStyle = m.styles.itemMention
+				case c.UnreadCount > 0 && !c.IsMuted:
+					nameStyle = m.styles.itemUnread
+				case c.IsMuted:
+					nameStyle = m.styles.itemMuted
+				}
+			}
 
 			prefixW := lipgloss.Width(prefixPlain)
 			badgeW := lipgloss.Width(badgeText)
@@ -509,18 +640,6 @@ func (m *Model) renderSidebar(w, h int) string {
 				continue
 			}
 
-			nameStyle := m.styles.itemNormal
-			switch {
-			case isActive:
-				nameStyle = m.styles.itemActive
-			case c.MentionCount > 0 && !c.IsMuted:
-				nameStyle = m.styles.itemMention
-			case c.UnreadCount > 0 && !c.IsMuted:
-				nameStyle = m.styles.itemUnread
-			case c.IsMuted:
-				nameStyle = m.styles.itemMuted
-			}
-
 			rendered := prefixStyled + nameStyle.Render(name) + strings.Repeat(" ", pad)
 			if badgeText != "" {
 				rendered += badgeStyle.Render(badgeText)
@@ -535,6 +654,66 @@ func (m *Model) renderSidebar(w, h int) string {
 	}
 	inner := clampLines(strings.Join(lines, "\n"), h-2)
 	return style.Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(inner)
+}
+
+func (m *Model) sidebarThreadPresentation(th store.UnreadThread, isActive bool) (prefixPlain, prefixStyled, label string) {
+	chName := th.ChannelName
+	if chName == "" {
+		if ch, ok := m.channelByID[th.ChannelID]; ok && ch.DisplayName != "" {
+			chName = ch.DisplayName
+		} else {
+			chName = "#" + th.ChannelID
+		}
+	}
+	snippet := strings.TrimSpace(th.RootText)
+	if snippet == "" {
+		snippet = strings.TrimSpace(th.LatestText)
+	}
+	if snippet != "" {
+		snippet = strings.Join(strings.Fields(snippet), " ")
+		// Clean up simple <@U...> mentions using userByID if available.
+		snippet = replaceQuickUserMentions(snippet, m.userByID)
+		label = chName + " · " + snippet
+	} else {
+		label = chName + " (thread)"
+	}
+	if isActive {
+		return "▸ ", m.styles.itemActive.Render("▸ "), label
+	}
+	if th.MentionCount > 0 {
+		return "🧵 ", m.styles.itemMention.Render("🧵 "), label
+	}
+	return "🧵 ", m.styles.threadHint.Render("🧵 "), label
+}
+
+func replaceQuickUserMentions(s string, users map[string]store.User) string {
+	for {
+		start := strings.Index(s, "<@")
+		if start < 0 {
+			break
+		}
+		end := strings.IndexByte(s[start:], '>')
+		if end < 0 {
+			break
+		}
+		raw := s[start+2 : start+end]
+		uid := raw
+		if bar := strings.IndexByte(raw, '|'); bar >= 0 {
+			uid = raw[:bar]
+		}
+		rep := "@" + uid
+		if u, ok := users[uid]; ok {
+			if u.DisplayName != "" {
+				rep = "@" + u.DisplayName
+			} else if u.RealName != "" {
+				rep = "@" + u.RealName
+			} else if u.Name != "" {
+				rep = "@" + u.Name
+			}
+		}
+		s = s[:start] + rep + s[start+end+1:]
+	}
+	return s
 }
 
 func (m *Model) sidebarChannelPresentation(c store.Channel, isActive bool) (prefixPlain, prefixStyled, label string) {

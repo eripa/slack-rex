@@ -823,6 +823,178 @@ func (c *Client) MarkConversation(ctx context.Context, channelID, ts string) err
 	}, nil)
 }
 
+// MarkThreadRead marks a subscribed Slack thread read up to readTS via subscriptions.thread.mark.
+func (c *Client) MarkThreadRead(ctx context.Context, channelID, threadTS, readTS string) error {
+	ts := readTS
+	if ts == "" {
+		ts = threadTS
+	}
+	return c.postForm(ctx, "subscriptions.thread.mark", url.Values{
+		"channel":   {channelID},
+		"thread_ts": {threadTS},
+		"ts":        {ts},
+		"read":      {"1"},
+	}, nil)
+}
+
+type rawThreadViewReply struct {
+	TS   string `json:"ts"`
+	User string `json:"user"`
+	Text string `json:"text"`
+}
+
+type rawThreadViewRoot struct {
+	Channel      string `json:"channel"`
+	TS           string `json:"ts"`
+	ThreadTS     string `json:"thread_ts"`
+	User         string `json:"user"`
+	Text         string `json:"text"`
+	LastRead     string `json:"last_read"`
+	LatestReply  string `json:"latest_reply"`
+	UnreadCount  int    `json:"unread_count"`
+	MentionCount int    `json:"mention_count"`
+}
+
+type rawThreadViewItem struct {
+	Channel       string               `json:"channel"`
+	ChannelID     string               `json:"channel_id"`
+	ThreadTS      string               `json:"thread_ts"`
+	LastRead      string               `json:"last_read"`
+	LatestReply   string               `json:"latest_reply"`
+	UnreadCount   int                  `json:"unread_count"`
+	MentionCount  int                  `json:"mention_count"`
+	RootMsg       *rawThreadViewRoot   `json:"root_msg"`
+	Root          *rawThreadViewRoot   `json:"root"`
+	UnreadReplies []rawThreadViewReply `json:"unread_replies"`
+	LatestReplies []rawThreadViewReply `json:"latest_replies"`
+}
+
+// parseThreadsViewPayload parses Slack's subscriptions.thread.getView response into unread threads.
+func parseThreadsViewPayload(teamID string, rawThreads json.RawMessage) []store.UnreadThread {
+	trimmed := strings.TrimSpace(string(rawThreads))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var items []rawThreadViewItem
+	if strings.HasPrefix(trimmed, "[") {
+		_ = json.Unmarshal(rawThreads, &items)
+	} else {
+		var wrapper struct {
+			Items []rawThreadViewItem `json:"items"`
+		}
+		if err := json.Unmarshal(rawThreads, &wrapper); err == nil {
+			items = wrapper.Items
+		}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+
+	now := time.Now().Unix()
+	out := make([]store.UnreadThread, 0, len(items))
+	for _, it := range items {
+		root := it.RootMsg
+		if root == nil {
+			root = it.Root
+		}
+		chID := it.Channel
+		if chID == "" {
+			chID = it.ChannelID
+		}
+		if chID == "" && root != nil {
+			chID = root.Channel
+		}
+		threadTS := it.ThreadTS
+		if threadTS == "" && root != nil {
+			if root.ThreadTS != "" {
+				threadTS = root.ThreadTS
+			} else {
+				threadTS = root.TS
+			}
+		}
+		if chID == "" || threadTS == "" {
+			continue
+		}
+
+		lastRead := it.LastRead
+		if lastRead == "" && root != nil {
+			lastRead = root.LastRead
+		}
+		latestReply := it.LatestReply
+		if latestReply == "" && root != nil {
+			latestReply = root.LatestReply
+		}
+		unreadCount := it.UnreadCount
+		if unreadCount == 0 && root != nil {
+			unreadCount = root.UnreadCount
+		}
+		mentionCount := it.MentionCount
+		if mentionCount == 0 && root != nil {
+			mentionCount = root.MentionCount
+		}
+
+		latestText := ""
+		if len(it.UnreadReplies) > 0 {
+			if len(it.UnreadReplies) > unreadCount {
+				unreadCount = len(it.UnreadReplies)
+			}
+			last := it.UnreadReplies[len(it.UnreadReplies)-1]
+			if last.TS > latestReply {
+				latestReply = last.TS
+			}
+			latestText = last.Text
+		} else if len(it.LatestReplies) > 0 {
+			last := it.LatestReplies[len(it.LatestReplies)-1]
+			if last.TS > latestReply {
+				latestReply = last.TS
+			}
+			latestText = last.Text
+		}
+		if unreadCount == 0 && latestReply != "" && lastRead != "" && latestReply > lastRead {
+			unreadCount = 1
+		}
+		if unreadCount <= 0 && mentionCount <= 0 {
+			continue
+		}
+
+		rootUser, rootText := "", ""
+		if root != nil {
+			rootUser = root.User
+			rootText = root.Text
+		}
+		out = append(out, store.UnreadThread{
+			TeamID:       teamID,
+			ChannelID:    chID,
+			ThreadTS:     threadTS,
+			LastRead:     lastRead,
+			LatestReply:  latestReply,
+			UnreadCount:  unreadCount,
+			MentionCount: mentionCount,
+			RootUserID:   rootUser,
+			RootText:     rootText,
+			LatestText:   latestText,
+			UpdatedAt:    now,
+		})
+	}
+	return out
+}
+
+// GetUnreadThreads fetches unread subscribed threads via Slack's subscriptions.thread.getView API.
+func (c *Client) GetUnreadThreads(ctx context.Context) ([]store.UnreadThread, error) {
+	var raw struct {
+		Threads json.RawMessage `json:"threads"`
+	}
+	params := url.Values{
+		"limit":          {"30"},
+		"current_ts":     {fmt.Sprintf("%d.000000", time.Now().Unix())},
+		"org_wide_aware": {"true"},
+	}
+	if err := c.postForm(ctx, "subscriptions.thread.getView", params, &raw); err != nil {
+		return nil, err
+	}
+	return parseThreadsViewPayload(c.teamID, raw.Threads), nil
+}
+
 func parseMutedPrefs(mutedCSV, allNotifJSON string, dst map[string]bool) {
 	for _, id := range strings.Split(mutedCSV, ",") {
 		if id = strings.TrimSpace(id); id != "" {
