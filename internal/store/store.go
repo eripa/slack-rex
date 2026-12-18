@@ -1024,6 +1024,38 @@ func (s *Store) ListMessages(teamID, channelID string, limit int) ([]Message, er
 	return msgs, nil
 }
 
+// HasMessage reports whether a message with the given ts is cached.
+func (s *Store) HasMessage(teamID, channelID, ts string) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE team_id = ? AND channel_id = ? AND ts = ?`, teamID, channelID, ts).Scan(&n)
+	return n > 0, err
+}
+
+// ListMessagesThrough returns the newest top-level messages reaching back to
+// aroundTS plus `before` older messages of context, so the timeline stays
+// contiguous from the target up to the latest message. The size is clamped to
+// [minLimit, maxLimit].
+func (s *Store) ListMessagesThrough(teamID, channelID, aroundTS string, before, minLimit, maxLimit int) ([]Message, error) {
+	var newer int
+	err := s.db.QueryRow(`
+		SELECT COUNT(*) FROM messages
+		WHERE team_id = ? AND channel_id = ?
+		  AND (thread_ts = '' OR thread_ts = ts OR subtype = 'thread_broadcast')
+		  AND ts >= ?
+	`, teamID, channelID, aroundTS).Scan(&newer)
+	if err != nil {
+		return nil, err
+	}
+	limit := newer + before
+	if limit < minLimit {
+		limit = minLimit
+	}
+	if maxLimit > 0 && limit > maxLimit {
+		limit = maxLimit
+	}
+	return s.ListMessages(teamID, channelID, limit)
+}
+
 // ListThreadReplies returns the parent message and all replies in chronological order.
 func (s *Store) ListThreadReplies(teamID, channelID, threadTS string, limit int) ([]Message, error) {
 	if limit <= 0 {

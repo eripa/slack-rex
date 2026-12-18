@@ -76,6 +76,34 @@ type navLocation struct {
 	threadTS    string
 }
 
+// searchJump records a search hit to highlight after its channel (and, for
+// thread replies, its thread) finishes loading.
+type searchJump struct {
+	teamID    string
+	channelID string
+	ts        string // the hit itself
+	parentTS  string // top-level message to select in the timeline
+	inThread  bool   // hit is a thread reply: open the thread and select it there
+}
+
+func newSearchJump(hit store.Message) *searchJump {
+	j := &searchJump{teamID: hit.TeamID, channelID: hit.ChannelID, ts: hit.TS, parentTS: hit.TS}
+	if hit.ThreadTS != "" && hit.ThreadTS != hit.TS && hit.Subtype != "thread_broadcast" {
+		j.parentTS = hit.ThreadTS
+		j.inThread = true
+	}
+	return j
+}
+
+func indexOfTS(msgs []store.Message, ts string) int {
+	for i := range msgs {
+		if msgs[i].TS == ts {
+			return i
+		}
+	}
+	return -1
+}
+
 // Tea messages for async RPC results & live daemon events.
 type (
 	bootstrapMsg struct {
@@ -292,6 +320,7 @@ type Model struct {
 	searchRem      bool
 	navBack        []navLocation
 	navForward     []navLocation
+	pendingJump    *searchJump // search hit to select once its channel/thread loads
 	emojiCatalog   []EmojiEntry
 	emojiIdx       int
 	emojiForInsert bool // true: insert into composer; false: react to selected message
@@ -646,12 +675,27 @@ func (m *Model) selfUpdateCmd() tea.Cmd {
 }
 
 func (m *Model) loadMessagesCmd(teamID, channel string, refresh bool) tea.Cmd {
+	return m.fetchMessagesCmd(teamID, channel, refresh, "")
+}
+
+// loadMessagesAroundCmd loads a channel with enough history to include aroundTS.
+func (m *Model) loadMessagesAroundCmd(teamID, channel, aroundTS string) tea.Cmd {
+	return m.fetchMessagesCmd(teamID, channel, false, aroundTS)
+}
+
+func (m *Model) fetchMessagesCmd(teamID, channel string, refresh bool, around string) tea.Cmd {
 	// Refresh once per TUI session so freshly upgraded Block Kit / attachment fields populate.
 	key := teamID + "/" + channel
 	if !refresh && !m.refreshedChans[key] {
 		refresh = true
 	}
 	m.refreshedChans[key] = true
+	// Keep a timeline that was widened (e.g. by jumping to a search hit) from
+	// shrinking back to the newest page on reload.
+	limit := 60
+	if len(m.messages) > limit && m.messages[0].TeamID == teamID && m.messages[0].ChannelID == channel {
+		limit = len(m.messages)
+	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(m.ctx, 12*time.Second)
 		defer cancel()
@@ -659,8 +703,9 @@ func (m *Model) loadMessagesCmd(teamID, channel string, refresh bool) tea.Cmd {
 		err := m.client.Call(ctx, "messages", rpc.MessagesParams{
 			TeamID:  teamID,
 			Channel: channel,
-			Limit:   60,
+			Limit:   limit,
 			Refresh: refresh,
+			Around:  around,
 		}, &res)
 		return messagesLoadedMsg{channel: res.Channel, messages: res.Messages, err: err}
 	}
@@ -1058,6 +1103,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case messagesLoadedMsg:
 		if msg.err != nil {
 			m.errLine = msg.err.Error()
+			m.pendingJump = nil
 			return m, nil
 		}
 		m.errLine = ""
@@ -1069,12 +1115,36 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.typingUserID = ""
 		}
 		wasAtBottom := !sameChan || m.timelineScroll < 0
+		prevSelTS := ""
+		if sameChan && len(m.messages) > 0 && m.messages[0].ChannelID == ch.ID && m.msgIdx >= 0 && m.msgIdx < len(m.messages) {
+			prevSelTS = m.messages[m.msgIdx].TS
+		}
 		m.activeChan = &ch
 		m.messages = msg.messages
 		m.msgCacheRev++
+		var jump *searchJump
+		if j := m.pendingJump; j != nil && j.teamID == ch.TeamID && j.channelID == ch.ID {
+			jump = j
+			if !j.inThread {
+				m.pendingJump = nil
+			}
+		}
+		jumpIdx := -1
+		if jump != nil {
+			jumpIdx = indexOfTS(m.messages, jump.parentTS)
+			if jumpIdx < 0 {
+				m.statusLine = "Search result is not in the loaded history"
+			}
+		}
 		if len(m.messages) == 0 {
 			m.msgIdx = 0
 			m.timelineScroll = -1
+			m.timelineManualScroll = false
+		} else if jumpIdx >= 0 {
+			m.msgIdx = jumpIdx
+			// Non-negative scroll so the view anchors on the hit instead of
+			// following the newest message; rendering scrolls it into view.
+			m.timelineScroll = 0
 			m.timelineManualScroll = false
 		} else if m.threadOpen && m.threadTS != "" {
 			// Highlight the parent message of the open thread if it's in the loaded timeline.
@@ -1095,6 +1165,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.msgIdx = len(m.messages) - 1
 			m.timelineScroll = -1
 			m.timelineManualScroll = false
+		} else if prevSelTS != "" {
+			if idx := indexOfTS(m.messages, prevSelTS); idx >= 0 {
+				m.msgIdx = idx
+			}
 		}
 		m.loadDraftIntoComposer()
 		m.syncOSCStatus()
@@ -1111,7 +1185,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if emoCmd := m.queueMessageCustomEmojisCmd(ch.TeamID, m.messages); emoCmd != nil {
 			cmds = append(cmds, emoCmd)
 		}
-		if m.threadOpen && m.threadTS != "" {
+		if jump != nil && jump.inThread {
+			cmds = append(cmds, m.loadThreadCmd(ch.TeamID, ch.ID, jump.parentTS, false))
+		} else if m.threadOpen && m.threadTS != "" {
 			cmds = append(cmds, m.loadThreadCmd(ch.TeamID, ch.ID, m.threadTS, true))
 		}
 		return m, tea.Batch(cmds...)
@@ -1119,6 +1195,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case threadLoadedMsg:
 		if msg.err != nil {
 			m.errLine = msg.err.Error()
+			m.pendingJump = nil
 			return m, nil
 		}
 		sameThread := m.threadOpen && m.threadTS == msg.threadTS
@@ -1135,6 +1212,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.threadIdx = len(m.threadMsgs) - 1
 			m.threadScroll = -1
 			m.threadManualScroll = false
+		}
+		if j := m.pendingJump; j != nil && j.inThread && j.teamID == msg.channel.TeamID && j.channelID == msg.channel.ID && j.parentTS == msg.threadTS {
+			m.pendingJump = nil
+			if idx := indexOfTS(m.threadMsgs, j.ts); idx >= 0 {
+				m.threadIdx = idx
+				m.threadScroll = 0
+				m.threadManualScroll = false
+				m.setFocus(focusThread)
+			}
 		}
 		m.loadDraftIntoComposer()
 		m.syncOSCStatus()
@@ -1663,16 +1749,25 @@ func (m *Model) handleModalClick(x, y int) (tea.Model, tea.Cmd) {
 	case modalSearch:
 		for _, r := range m.modalItemHits {
 			if r.contains(x, y) && r.idx >= 0 && r.idx < len(m.searchRes) {
-				hit := m.searchRes[r.idx]
-				m.pushNavHistory()
-				m.modal = modalNone
-				m.modalInput.Blur()
-				m.setFocus(focusTimeline)
-				return m, m.loadMessagesCmd(hit.TeamID, hit.ChannelID, false)
+				return m, m.jumpToSearchHit(m.searchRes[r.idx])
 			}
 		}
 	}
 	return m, nil
+}
+
+// jumpToSearchHit closes the search modal and opens the hit's channel with the
+// hit selected (inside its thread when it is a reply).
+func (m *Model) jumpToSearchHit(hit store.Message) tea.Cmd {
+	m.pushNavHistory()
+	m.modal = modalNone
+	m.modalInput.Blur()
+	m.threadOpen = false
+	m.threadTS = ""
+	m.setFocus(focusTimeline)
+	j := newSearchJump(hit)
+	m.pendingJump = j
+	return m.loadMessagesAroundCmd(hit.TeamID, hit.ChannelID, j.parentTS)
 }
 
 func (m *Model) confirmEmojiSelection() (tea.Model, tea.Cmd) {
@@ -2548,12 +2643,7 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "enter":
 			if len(m.searchRes) > 0 && m.searchIdx < len(m.searchRes) && strings.TrimSpace(m.modalInput.Value()) != "" {
-				hit := m.searchRes[m.searchIdx]
-				m.pushNavHistory()
-				m.modal = modalNone
-				m.modalInput.Blur()
-				m.setFocus(focusTimeline)
-				return m, m.loadMessagesCmd(hit.TeamID, hit.ChannelID, false)
+				return m, m.jumpToSearchHit(m.searchRes[m.searchIdx])
 			}
 			q := strings.TrimSpace(m.modalInput.Value())
 			if q == "" {

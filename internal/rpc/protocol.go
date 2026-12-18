@@ -72,6 +72,9 @@ type MessagesParams struct {
 	Channel string `json:"channel"`
 	Limit   int    `json:"limit,omitempty"`
 	Refresh bool   `json:"refresh,omitempty"`
+	// Around, when set to a top-level message ts, extends the result back far
+	// enough to include that message (fetching it from Slack if uncached).
+	Around string `json:"around,omitempty"`
 }
 
 // MessagesResult returns the resolved channel and its messages.

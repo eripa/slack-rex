@@ -23,6 +23,9 @@ import (
 	"github.com/kvkenyon/slack-rex/internal/version"
 )
 
+// maxAroundMessages caps how far back a jump-to-message request widens the timeline.
+const maxAroundMessages = 1000
+
 type workspaceRuntime struct {
 	creds     auth.WorkspaceCredentials
 	client    *slack.Client
@@ -819,8 +822,28 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 				}
 			}
 		}
+		list := func() ([]store.Message, error) { return d.store.ListMessages(ch.TeamID, ch.ID, limit) }
+		if p.Around != "" {
+			// Jumping to a search hit: make sure the target is cached, then widen
+			// the window so it is included.
+			if ok, _ := d.store.HasMessage(ch.TeamID, ch.ID, p.Around); !ok {
+				if rt, rerr := d.getRuntime(ch.TeamID); rerr == nil {
+					if fetched, ferr := rt.client.ConversationsHistoryAt(ctx, ch.ID, p.Around, 20); ferr == nil {
+						for _, m := range fetched {
+							_ = d.store.UpsertMessage(m)
+						}
+					}
+				}
+			}
+			list = func() ([]store.Message, error) {
+				return d.store.ListMessagesThrough(ch.TeamID, ch.ID, p.Around, 10, limit, maxAroundMessages)
+			}
+			if around, aerr := list(); aerr == nil {
+				msgs = around
+			}
+		}
 		if d.hydrateMissingUsers(ctx, ch.TeamID, collectUserIDsFromMessages(msgs)) {
-			msgs, _ = d.store.ListMessages(ch.TeamID, ch.ID, limit)
+			msgs, _ = list()
 		}
 		return rpc.MessagesResult{Channel: ch, Messages: msgs}, nil
 

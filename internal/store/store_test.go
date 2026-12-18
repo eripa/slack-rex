@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 )
@@ -249,5 +250,51 @@ func TestUnreadThreadsLifecycleAndInbox(t *testing.T) {
 	listAfter, _ := st.ListUnreadThreads("T1", false)
 	if len(listAfter) != 0 {
 		t.Fatalf("expected 0 unread threads after MarkThreadRead, got %+v", listAfter)
+	}
+}
+
+func TestListMessagesThroughIncludesTarget(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "through.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ts := func(i int) string { return fmt.Sprintf("17000%05d.000100", i) }
+	for i := 0; i < 100; i++ {
+		if err := st.UpsertMessage(Message{TeamID: "T1", ChannelID: "C1", TS: ts(i), Text: "m"}); err != nil {
+			t.Fatalf("UpsertMessage: %v", err)
+		}
+	}
+	// Thread replies are not top-level and must not count toward the window.
+	if err := st.UpsertMessage(Message{TeamID: "T1", ChannelID: "C1", TS: "1700000050.000200", ThreadTS: ts(50), Text: "reply"}); err != nil {
+		t.Fatalf("UpsertMessage reply: %v", err)
+	}
+
+	if ok, _ := st.HasMessage("T1", "C1", ts(20)); !ok {
+		t.Fatalf("HasMessage should find cached message")
+	}
+	if ok, _ := st.HasMessage("T1", "C1", "1.0"); ok {
+		t.Fatalf("HasMessage should not find missing message")
+	}
+
+	msgs, err := st.ListMessagesThrough("T1", "C1", ts(20), 10, 60, 1000)
+	if err != nil {
+		t.Fatalf("ListMessagesThrough: %v", err)
+	}
+	if len(msgs) != 90 || msgs[0].TS != ts(10) || msgs[len(msgs)-1].TS != ts(99) {
+		t.Fatalf("expected 90 msgs %s..%s, got %d %s..%s", ts(10), ts(99), len(msgs), msgs[0].TS, msgs[len(msgs)-1].TS)
+	}
+
+	// Recent targets still get the normal minimum page.
+	msgs, _ = st.ListMessagesThrough("T1", "C1", ts(95), 10, 60, 1000)
+	if len(msgs) != 60 {
+		t.Fatalf("expected min page of 60, got %d", len(msgs))
+	}
+
+	// The cap wins over reaching the target.
+	msgs, _ = st.ListMessagesThrough("T1", "C1", ts(0), 10, 60, 75)
+	if len(msgs) != 75 {
+		t.Fatalf("expected cap of 75, got %d", len(msgs))
 	}
 }
