@@ -161,9 +161,13 @@ func fatal(err error) {
 }
 
 func printJSON(v any) {
-	enc := json.NewEncoder(os.Stdout)
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(v); err != nil {
+		fatal(err)
+	}
+	if _, err := io.WriteString(os.Stdout, termtext.Sanitize(b.String())); err != nil {
 		fatal(err)
 	}
 }
