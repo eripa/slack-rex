@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +16,10 @@ import (
 	"strings"
 )
 
-const keychainService = "slack-rex"
+const (
+	keychainService      = "slack-rex"
+	maxSecurityLineBytes = 3900 // security -i splits lines beyond 4095 bytes
+)
 
 // WorkspaceCredentials holds session credentials for a single Slack workspace.
 type WorkspaceCredentials struct {
@@ -36,12 +41,29 @@ type Store interface {
 	Delete(teamID string) error
 }
 
-// NewDefaultStore returns a macOS Keychain store when running normally on macOS,
-// or a 0600 file store when SLACK_REX_HOME is overridden or on non-macOS systems.
+// KeychainServiceForHome returns the macOS Keychain service name for a given SLACK_REX_HOME.
+// Default installs (empty home) use "slack-rex" for backwards compatibility; custom SLACK_REX_HOME
+// paths get an isolated hashed service name so profiles/tests never overwrite production credentials.
+func KeychainServiceForHome(home string) string {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return keychainService
+	}
+	if abs, err := filepath.Abs(home); err == nil {
+		home = abs
+	}
+	home = filepath.Clean(home)
+	sum := sha256.Sum256([]byte(home))
+	return keychainService + "-" + hex.EncodeToString(sum[:6])
+}
+
+// NewDefaultStore returns a macOS Keychain store on macOS unless explicitly opted out
+// via SLACK_REX_NO_KEYCHAIN, or a 0600 file store on non-macOS systems.
+// When SLACK_REX_HOME is set on macOS, Keychain storage is isolated per SLACK_REX_HOME path.
 func NewDefaultStore(fallbackPath string) Store {
-	if runtime.GOOS == "darwin" && os.Getenv("SLACK_REX_HOME") == "" && os.Getenv("SLACK_REX_NO_KEYCHAIN") == "" {
+	if runtime.GOOS == "darwin" && os.Getenv("SLACK_REX_NO_KEYCHAIN") == "" {
 		return &KeychainStore{
-			service:      keychainService,
+			service:      KeychainServiceForHome(os.Getenv("SLACK_REX_HOME")),
 			fallbackFile: &FileStore{path: fallbackPath},
 		}
 	}
@@ -136,18 +158,48 @@ func (f *FileStore) readAll() (map[string]WorkspaceCredentials, error) {
 }
 
 func (f *FileStore) writeAll(m map[string]WorkspaceCredentials) error {
-	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+	dir := filepath.Dir(f.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := f.path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".credentials-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, f.path)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, f.path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (f *FileStore) List() ([]WorkspaceCredentials, error) {
@@ -196,32 +248,91 @@ func (f *FileStore) Delete(teamID string) error {
 	return f.writeAll(m)
 }
 
-// KeychainStore stores a JSON bundle of workspace credentials in macOS Keychain
-// using /usr/bin/security, falling back to FileStore only if Keychain is inaccessible.
+// KeychainStore stores workspace credentials in macOS Keychain using /usr/bin/security.
+// Secrets are passed over stdin via `security -i` (never in process argv), and write failures
+// return an explicit error rather than silently downgrading to plaintext files.
 type KeychainStore struct {
 	service      string
 	fallbackFile *FileStore
 }
 
-const keychainAccount = "workspaces"
+const (
+	keychainAccount         = "workspaces"
+	keychainWorkspacePrefix = "workspace-"
+)
 
-func (k *KeychainStore) readAll() (map[string]WorkspaceCredentials, error) {
-	cmd := exec.Command("/usr/bin/security", "find-generic-password", "-s", k.service, "-a", keychainAccount, "-w")
+type splitKeychainManifest struct {
+	SplitTeams []string `json:"_split_teams"`
+}
+
+// formatSecurityAddCmd formats an interactive `security -i` command line for adding
+// or updating a generic password without placing the secret in argv.
+func formatSecurityAddCmd(service, account, secret string) string {
+	esc := func(s string) string {
+		s = strings.ReplaceAll(s, `\`, `\\`)
+		s = strings.ReplaceAll(s, `"`, `\"`)
+		s = strings.ReplaceAll(s, "\r", "")
+		s = strings.ReplaceAll(s, "\n", "")
+		return s
+	}
+	return fmt.Sprintf(`add-generic-password -U -s "%s" -a "%s" -w "%s"`, esc(service), esc(account), esc(secret))
+}
+
+func (k *KeychainStore) readAccount(account string) (string, bool, error) {
+	cmd := exec.Command("/usr/bin/security", "find-generic-password", "-s", k.service, "-a", account, "-w")
 	out, err := cmd.Output()
 	if err != nil {
 		// Exit code 44 is errSecItemNotFound on macOS.
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 44 {
-			return make(map[string]WorkspaceCredentials), nil
+			return "", false, nil
 		}
-		if k.fallbackFile != nil {
-			return k.fallbackFile.readAll()
-		}
-		return nil, fmt.Errorf("keychain read: %w", err)
+		return "", false, fmt.Errorf("keychain read (%s): %w (set SLACK_REX_NO_KEYCHAIN=1 to use the 0600 file store explicitly)", account, err)
+	}
+	return strings.TrimSpace(string(out)), true, nil
+}
+
+func (k *KeychainStore) writeAccount(account, secret string) error {
+	line := formatSecurityAddCmd(k.service, account, secret)
+	if len(line) > maxSecurityLineBytes {
+		return fmt.Errorf("keychain item %q exceeds security -i command length limit (%d > %d bytes)", account, len(line), maxSecurityLineBytes)
+	}
+	cmd := exec.Command("/usr/bin/security", "-i")
+	cmd.Stdin = strings.NewReader(line + "\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("keychain write (%s): %w (%s); set SLACK_REX_NO_KEYCHAIN=1 to opt into the 0600 file store explicitly", account, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (k *KeychainStore) readAll() (map[string]WorkspaceCredentials, error) {
+	trimmed, found, err := k.readAccount(keychainAccount)
+	if err != nil {
+		return nil, err
 	}
 	m := make(map[string]WorkspaceCredentials)
-	trimmed := strings.TrimSpace(string(out))
-	if trimmed == "" {
+	if !found || trimmed == "" {
+		return m, nil
+	}
+	// Check if credentials were split across per-workspace items to stay under security -i's 4095-byte limit.
+	var manifest splitKeychainManifest
+	if err := json.Unmarshal([]byte(trimmed), &manifest); err == nil && len(manifest.SplitTeams) > 0 {
+		for _, tid := range manifest.SplitTeams {
+			raw, ok, rerr := k.readAccount(keychainWorkspacePrefix + tid)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if !ok || raw == "" {
+				continue
+			}
+			var creds WorkspaceCredentials
+			if err := json.Unmarshal([]byte(raw), &creds); err != nil {
+				return nil, fmt.Errorf("keychain decode (%s): %w", tid, err)
+			}
+			if creds.TeamID != "" {
+				m[creds.TeamID] = creds
+			}
+		}
 		return m, nil
 	}
 	if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
@@ -235,14 +346,30 @@ func (k *KeychainStore) writeAll(m map[string]WorkspaceCredentials) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command("/usr/bin/security", "add-generic-password", "-U", "-s", k.service, "-a", keychainAccount, "-w", string(data))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		if k.fallbackFile != nil {
-			return k.fallbackFile.writeAll(m)
-		}
-		return fmt.Errorf("keychain write: %w (%s)", err, strings.TrimSpace(string(out)))
+	if len(formatSecurityAddCmd(k.service, keychainAccount, string(data))) <= maxSecurityLineBytes {
+		return k.writeAccount(keychainAccount, string(data))
 	}
-	return nil
+	// Large workspace bundles exceed security -i's 4095-byte command line limit; store one item per workspace
+	// and write a compact manifest under the main account.
+	teamIDs := make([]string, 0, len(m))
+	for tid := range m {
+		teamIDs = append(teamIDs, tid)
+	}
+	sort.Strings(teamIDs)
+	for _, tid := range teamIDs {
+		itemData, merr := json.Marshal(m[tid])
+		if merr != nil {
+			return merr
+		}
+		if werr := k.writeAccount(keychainWorkspacePrefix+tid, string(itemData)); werr != nil {
+			return werr
+		}
+	}
+	manifestData, err := json.Marshal(splitKeychainManifest{SplitTeams: teamIDs})
+	if err != nil {
+		return err
+	}
+	return k.writeAccount(keychainAccount, string(manifestData))
 }
 
 func (k *KeychainStore) List() ([]WorkspaceCredentials, error) {

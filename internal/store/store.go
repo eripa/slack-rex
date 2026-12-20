@@ -1308,20 +1308,14 @@ func (s *Store) ReplaceUnreadThreads(teamID string, threads []UnreadThread) erro
 	return tx.Commit()
 }
 
-// IncrementUnreadThread records a live unread thread reply (and updates the parent message's reply counters).
+// IncrementUnreadThread records a live unread thread reply in unread_threads.
+// Note: parent message reply_count / latest_reply are maintained separately by BumpThreadReply.
 func (s *Store) IncrementUnreadThread(teamID, channelID, threadTS, replyTS, replyText string, isMention bool) error {
 	if teamID == "" || channelID == "" || threadTS == "" {
 		return nil
 	}
 	var rootUser, rootText string
 	_ = s.db.QueryRow(`SELECT user_id, text FROM messages WHERE team_id = ? AND channel_id = ? AND ts = ?`, teamID, channelID, threadTS).Scan(&rootUser, &rootText)
-
-	_, _ = s.db.Exec(`
-		UPDATE messages
-		SET reply_count = reply_count + 1,
-		    latest_reply = CASE WHEN ? > latest_reply THEN ? ELSE latest_reply END
-		WHERE team_id = ? AND channel_id = ? AND ts = ?
-	`, replyTS, replyTS, teamID, channelID, threadTS)
 
 	mentionInc := 0
 	if isMention {
@@ -1381,6 +1375,10 @@ func (s *Store) ListUnreadThreads(teamID string, includeMuted bool) ([]UnreadThr
 	if err != nil {
 		return nil, err
 	}
+	return s.listUnreadThreadsWithChannels(teamID, includeMuted, chans)
+}
+
+func (s *Store) listUnreadThreadsWithChannels(teamID string, includeMuted bool, chans []Channel) ([]UnreadThread, error) {
 	chanByKey := make(map[string]Channel, len(chans))
 	for _, c := range chans {
 		chanByKey[c.TeamID+"/"+c.ID] = c
@@ -1434,6 +1432,45 @@ func (s *Store) ListUnreadThreads(teamID string, includeMuted bool) ([]UnreadThr
 	return out, rows.Err()
 }
 
+// latestMessagesByChannel fetches the newest cached top-level message for each channel in one query.
+func (s *Store) latestMessagesByChannel(teamID string) map[string]Message {
+	query := `
+		SELECT m.team_id, m.channel_id, m.ts, m.thread_ts, m.user_id, m.bot_id, m.username, m.text, m.subtype,
+		       m.edited_ts, m.reply_count, m.latest_reply, m.reactions_json, m.files_json, m.attachments_json, m.blocks_json, m.created_at,
+		       COALESCE(u.display_name, ''), COALESCE(u.real_name, ''), COALESCE(u.name, ''),
+		       COALESCE(NULLIF(m.avatar_url, ''), u.avatar_url, '')
+		FROM messages m
+		INNER JOIN (
+			SELECT team_id, channel_id, MAX(ts) AS max_ts
+			FROM messages
+			WHERE (thread_ts = '' OR thread_ts = ts OR subtype = 'thread_broadcast')
+	`
+	var args []any
+	if teamID != "" {
+		query += ` AND team_id = ?`
+		args = append(args, teamID)
+	}
+	query += `
+			GROUP BY team_id, channel_id
+		) latest ON m.team_id = latest.team_id AND m.channel_id = latest.channel_id AND m.ts = latest.max_ts
+		LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
+	`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]Message, len(msgs))
+	for _, m := range msgs {
+		out[m.TeamID+"/"+m.ChannelID] = m
+	}
+	return out
+}
+
 // Inbox returns prioritized items needing attention: mentions > unread DMs > staged drafts > unread channels & threads.
 func (s *Store) Inbox(teamID string, includeMuted bool) ([]InboxItem, error) {
 	chans, err := s.ListChannels(teamID)
@@ -1452,15 +1489,27 @@ func (s *Store) Inbox(teamID string, includeMuted bool) ([]InboxItem, error) {
 		}
 	}
 
-	var items []InboxItem
+	// Pre-filter active inbox channels and fetch their latest messages in a single query.
+	var activeChans []Channel
 	for _, c := range chans {
-		d, hasDraft := draftByChan[c.TeamID+"/"+c.ID]
+		_, hasDraft := draftByChan[c.TeamID+"/"+c.ID]
 		if c.UnreadCount == 0 && c.MentionCount == 0 && !hasDraft {
 			continue
 		}
 		if c.IsMuted && !includeMuted && !hasDraft {
 			continue
 		}
+		activeChans = append(activeChans, c)
+	}
+
+	var latestByChan map[string]Message
+	if len(activeChans) > 0 {
+		latestByChan = s.latestMessagesByChannel(teamID)
+	}
+
+	var items []InboxItem
+	for _, c := range activeChans {
+		d, hasDraft := draftByChan[c.TeamID+"/"+c.ID]
 
 		priority := "unread"
 		switch {
@@ -1473,9 +1522,7 @@ func (s *Store) Inbox(teamID string, includeMuted bool) ([]InboxItem, error) {
 		}
 
 		var author, preview, threadTS string
-		msgs, _ := s.ListMessages(c.TeamID, c.ID, 1)
-		if len(msgs) > 0 {
-			last := msgs[len(msgs)-1]
+		if last, ok := latestByChan[c.TeamID+"/"+c.ID]; ok {
 			author = last.AuthorName
 			preview = singleLinePreview(last.Text, 120)
 			threadTS = last.ThreadTS
@@ -1502,8 +1549,8 @@ func (s *Store) Inbox(teamID string, includeMuted bool) ([]InboxItem, error) {
 		})
 	}
 
-	// Include unread subscribed threads in Inbox so Rex pills and pickers surface them too.
-	if threads, terr := s.ListUnreadThreads(teamID, includeMuted); terr == nil {
+	// Include unread subscribed threads in Inbox reusing already-loaded channels.
+	if threads, terr := s.listUnreadThreadsWithChannels(teamID, includeMuted, chans); terr == nil {
 		for _, th := range threads {
 			priority := "unread"
 			if th.MentionCount > 0 {

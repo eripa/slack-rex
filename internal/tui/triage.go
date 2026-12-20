@@ -265,7 +265,7 @@ func (m *Model) handleTriageKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc", "T", "q":
 		m.exitTriageMode()
-		return m, m.loadBootstrapCmd()
+		return m, m.loadBootstrapCmd(m.activeTeam)
 	case "Z":
 		m.openZenModal()
 		return m, nil
@@ -974,7 +974,7 @@ func (m *Model) handleZenSetResult(msg zenSetResultMsg) tea.Cmd {
 			cmds = append(cmds, m.setStatus("Zen ended — opening Priority Triage"), m.enterTriageMode())
 			return tea.Batch(cmds...)
 		}
-		cmds = append(cmds, m.setStatus(fmt.Sprintf("Zen ended (%d missed · %d urgent — press T for Triage)", msg.res.Missed, msg.res.Urgent)), m.loadBootstrapCmd())
+		cmds = append(cmds, m.setStatus(fmt.Sprintf("Zen ended (%d missed · %d urgent — press T for Triage)", msg.res.Missed, msg.res.Urgent)), m.loadBootstrapCmd(m.activeTeam))
 		return tea.Batch(cmds...)
 	}
 	if msg.res.Until > 0 {

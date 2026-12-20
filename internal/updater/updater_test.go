@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -140,5 +142,90 @@ func TestApplyVerifiedUpdateAndRejectBadChecksum(t *testing.T) {
 	res2, err := Apply(context.Background(), opts)
 	if err != nil || res2.Updated || res2.Available {
 		t.Fatalf("expected up-to-date no-op, got %+v err=%v", res2, err)
+	}
+}
+
+func TestApplyEd25519SignatureVerification(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newBin := []byte("#!/bin/sh\necho signed v0.5.0\n")
+	archive := makeTestTarGz(t, "slack-rex", newBin)
+	sum := sha256.Sum256(archive)
+	assetName := "slack-rex_v0.5.0_darwin_arm64.tar.gz"
+	checksums := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), assetName)
+	sigHex := hex.EncodeToString(ed25519.Sign(priv, []byte(checksums))) + "\n"
+
+	includeSig := true
+	serveSig := sigHex
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/slack-rex/releases/latest":
+			assets := []ReleaseAsset{
+				{Name: assetName, BrowserDownloadURL: "https://mock.github.test/download/" + assetName},
+				{Name: "checksums.txt", BrowserDownloadURL: "https://mock.github.test/download/checksums.txt"},
+			}
+			if includeSig {
+				assets = append(assets, ReleaseAsset{
+					Name:               "checksums.txt.sig",
+					BrowserDownloadURL: "https://mock.github.test/download/checksums.txt.sig",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(Release{TagName: "v0.5.0", Assets: assets})
+		case "/download/" + assetName:
+			_, _ = w.Write(archive)
+		case "/download/checksums.txt":
+			_, _ = w.Write([]byte(checksums))
+		case "/download/checksums.txt.sig":
+			_, _ = w.Write([]byte(serveSig))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	target := filepath.Join(t.TempDir(), "slack-rex")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baseOpts := Options{
+		Repo:           "acme/slack-rex",
+		CurrentVersion: "v0.4.0",
+		TargetPath:     target,
+		GOOS:           "darwin",
+		GOARCH:         "arm64",
+		APIBaseURL:     "https://mock.github.test",
+		HTTPClient:     &http.Client{Transport: roundTripHandler{h: h}},
+		PublicKey:      pub,
+	}
+
+	// 1. Missing signature asset must fail when PublicKey is pinned.
+	includeSig = false
+	if _, err := Apply(context.Background(), baseOpts); err == nil {
+		t.Fatalf("expected error when checksums.txt.sig is missing")
+	}
+
+	// 2. Wrong public key must reject.
+	includeSig = true
+	badKeyOpts := baseOpts
+	badKeyOpts.PublicKey = otherPub
+	if _, err := Apply(context.Background(), badKeyOpts); err == nil {
+		t.Fatalf("expected signature verification failure with wrong key")
+	}
+
+	// 3. Valid signature succeeds and atomically replaces binary.
+	res, err := Apply(context.Background(), baseOpts)
+	if err != nil || !res.Updated {
+		t.Fatalf("expected signed Apply to succeed: res=%+v err=%v", res, err)
+	}
+	got, _ := os.ReadFile(target)
+	if !bytes.Equal(got, newBin) {
+		t.Fatalf("unexpected installed binary: %q", string(got))
 	}
 }

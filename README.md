@@ -225,7 +225,11 @@ Pick your preferred CLI (`auto` / `claude` / `codex` / `agy` / `opencode`) anyti
 
 ## Security & Privacy
 
-- **Local-only credentials:** Your `xoxc-` token and `d=xoxd-` cookie are stored in **macOS Keychain** (`security` framework) and never written to plaintext config files or logs.
+- **Local-only credentials:** Your `xoxc-` token and `d=xoxd-` cookie are stored in **macOS Keychain** (`security -i` via stdin, never argv) and never silently downgraded to plaintext files. Custom `SLACK_REX_HOME` profiles use isolated Keychain service names unless `SLACK_REX_NO_KEYCHAIN=1` is explicitly set.
+- **Daemon-enforced agent safety:** The daemon exposes a restricted `agent.sock` (read-only + draft staging) used by `slack-rex mcp` by default; direct send/react/upload/config RPCs require explicit `--allow-send` or the TUI/CLI `daemon.sock`.
+- **Semantic search privacy:** `auto` semantic search only uses local **Ollama**. Cloud embedding providers (`openai`, `gemini`) never activate automatically from environment variables — they require explicit selection in Settings/config.
+- **Cloud snapshot sync:** Credentials stay in Keychain and are never synced, **but `cache-snapshot.db` stores cached Slack messages, DMs, and drafts in plaintext** in your chosen iCloud/Google Drive/custom folder.
+- **Signed updates:** `slack-rex update` verifies SHA-256 checksums and supports pinned Ed25519 signature verification (`checksums.txt.sig`) when built with `RELEASE_PUBLIC_KEY`.
 - **Direct connection:** `slack-rex` talks directly to `slack.com` over HTTPS/WSS — zero proxy servers, zero telemetry, zero analytics.
 - **No CGo required:** Compiles to a single static Go binary (`modernc.org/sqlite`).
 

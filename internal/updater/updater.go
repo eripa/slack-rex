@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +29,11 @@ const (
 	maxBinarySize  = 100 << 20
 )
 
+// ReleasePublicKey is an optional hex- or base64-encoded Ed25519 public key pinned at build time
+// via -ldflags "-X github.com/kvkenyon/slack-rex/internal/updater.ReleasePublicKey=<hex>".
+// When non-empty, Apply requires and verifies checksums.txt.sig before trusting checksums.txt.
+var ReleasePublicKey = ""
+
 // ReleaseAsset represents a single file attached to a GitHub release.
 type ReleaseAsset struct {
 	Name               string `json:"name"`
@@ -42,15 +49,17 @@ type Release struct {
 
 // Options configures update checking and binary replacement.
 type Options struct {
-	Repo           string
-	CurrentVersion string
-	TargetPath     string
-	GOOS           string
-	GOARCH         string
-	Force          bool
-	CheckOnly      bool
-	APIBaseURL     string
-	HTTPClient     *http.Client
+	Repo             string
+	CurrentVersion   string
+	TargetPath       string
+	GOOS             string
+	GOARCH           string
+	Force            bool
+	CheckOnly        bool
+	APIBaseURL       string
+	HTTPClient       *http.Client
+	PublicKey        ed25519.PublicKey // optional pinned Ed25519 public key; defaults to ReleasePublicKey if set
+	RequireSignature bool              // fail if no pinned public key or checksums.txt.sig is present
 }
 
 // Result reports the outcome of an update check or install.
@@ -148,18 +157,39 @@ func Apply(ctx context.Context, opts Options) (Result, error) {
 	res.BinaryPath = targetPath
 
 	assetName := fmt.Sprintf("slack-rex_%s_%s_%s.tar.gz", rel.TagName, opts.GOOS, opts.GOARCH)
-	archiveAsset, checksumAsset, err := findAssets(rel, assetName)
+	archiveAsset, checksumAsset, sigAsset, err := findAssets(rel, assetName)
 	if err != nil {
 		return res, err
+	}
+
+	pubKey, err := resolvePublicKey(opts.PublicKey)
+	if err != nil {
+		return res, err
+	}
+	if opts.RequireSignature && len(pubKey) == 0 {
+		return res, errors.New("signature verification required, but no pinned release public key is configured")
+	}
+
+	checksumBytes, err := downloadBytes(ctx, opts.HTTPClient, checksumAsset.BrowserDownloadURL, opts.CurrentVersion, 1<<20)
+	if err != nil {
+		return res, fmt.Errorf("download checksums.txt: %w", err)
+	}
+	if len(pubKey) > 0 {
+		if sigAsset.BrowserDownloadURL == "" {
+			return res, fmt.Errorf("release %s is missing checksums.txt.sig required for signature verification", rel.TagName)
+		}
+		sigBytes, err := downloadBytes(ctx, opts.HTTPClient, sigAsset.BrowserDownloadURL, opts.CurrentVersion, 64<<10)
+		if err != nil {
+			return res, fmt.Errorf("download checksums.txt.sig: %w", err)
+		}
+		if err := VerifySignature(checksumBytes, sigBytes, pubKey); err != nil {
+			return res, err
+		}
 	}
 
 	archiveBytes, err := downloadBytes(ctx, opts.HTTPClient, archiveAsset.BrowserDownloadURL, opts.CurrentVersion, maxArchiveSize)
 	if err != nil {
 		return res, fmt.Errorf("download %s: %w", assetName, err)
-	}
-	checksumBytes, err := downloadBytes(ctx, opts.HTTPClient, checksumAsset.BrowserDownloadURL, opts.CurrentVersion, 1<<20)
-	if err != nil {
-		return res, fmt.Errorf("download checksums.txt: %w", err)
 	}
 	if err := VerifySHA256(archiveBytes, string(checksumBytes), assetName); err != nil {
 		return res, err
@@ -175,22 +205,72 @@ func Apply(ctx context.Context, opts Options) (Result, error) {
 	return res, nil
 }
 
-func findAssets(rel Release, assetName string) (archive, checksums ReleaseAsset, err error) {
-	for _, a := range rel.Assets {
-		if a.Name == assetName {
-			archive = a
+func resolvePublicKey(override ed25519.PublicKey) (ed25519.PublicKey, error) {
+	if len(override) > 0 {
+		if len(override) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("invalid Ed25519 public key length: %d", len(override))
 		}
-		if a.Name == "checksums.txt" {
+		return override, nil
+	}
+	raw := strings.TrimSpace(ReleasePublicKey)
+	if raw == "" {
+		return nil, nil
+	}
+	return ParsePublicKey(raw)
+}
+
+// ParsePublicKey decodes a hex- or base64-encoded 32-byte Ed25519 public key.
+func ParsePublicKey(encoded string) (ed25519.PublicKey, error) {
+	s := strings.TrimSpace(encoded)
+	if b, err := hex.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b), nil
+	}
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(b), nil
+	}
+	return nil, errors.New("invalid Ed25519 public key (expected 32-byte hex or base64)")
+}
+
+// VerifySignature verifies an Ed25519 signature (raw 64 bytes, hex, or base64) over data.
+func VerifySignature(data, sigBytes []byte, pubKey ed25519.PublicKey) error {
+	if len(pubKey) != ed25519.PublicKeySize {
+		return errors.New("invalid Ed25519 public key")
+	}
+	sig := sigBytes
+	if len(sig) != ed25519.SignatureSize {
+		trimmed := strings.TrimSpace(string(sigBytes))
+		if b, err := hex.DecodeString(trimmed); err == nil && len(b) == ed25519.SignatureSize {
+			sig = b
+		} else if b, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(b) == ed25519.SignatureSize {
+			sig = b
+		} else {
+			return errors.New("invalid Ed25519 signature encoding")
+		}
+	}
+	if !ed25519.Verify(pubKey, data, sig) {
+		return errors.New("release checksums.txt signature verification failed")
+	}
+	return nil
+}
+
+func findAssets(rel Release, assetName string) (archive, checksums, sig ReleaseAsset, err error) {
+	for _, a := range rel.Assets {
+		switch a.Name {
+		case assetName:
+			archive = a
+		case "checksums.txt":
 			checksums = a
+		case "checksums.txt.sig":
+			sig = a
 		}
 	}
 	if archive.BrowserDownloadURL == "" {
-		return ReleaseAsset{}, ReleaseAsset{}, fmt.Errorf("release %s does not include asset %s", rel.TagName, assetName)
+		return ReleaseAsset{}, ReleaseAsset{}, ReleaseAsset{}, fmt.Errorf("release %s does not include asset %s", rel.TagName, assetName)
 	}
 	if checksums.BrowserDownloadURL == "" {
-		return ReleaseAsset{}, ReleaseAsset{}, fmt.Errorf("release %s is missing checksums.txt", rel.TagName)
+		return ReleaseAsset{}, ReleaseAsset{}, ReleaseAsset{}, fmt.Errorf("release %s is missing checksums.txt", rel.TagName)
 	}
-	return archive, checksums, nil
+	return archive, checksums, sig, nil
 }
 
 func downloadBytes(ctx context.Context, client *http.Client, rawURL, ver string, limit int64) ([]byte, error) {

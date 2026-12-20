@@ -103,9 +103,10 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 }
 
 func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPCResponse {
-	// Notifications have no ID and must not receive a response.
-	isNotification := len(req.ID) == 0 || string(req.ID) == "null" && strings.HasPrefix(req.Method, "notifications/")
-	if isNotification && strings.HasPrefix(req.Method, "notifications/") {
+	// Notifications have no ID (or explicit JSON null) and must not receive a response.
+	hasNoID := len(req.ID) == 0 || string(req.ID) == "null"
+	isNotification := hasNoID && strings.HasPrefix(req.Method, "notifications/")
+	if isNotification {
 		return nil
 	}
 
@@ -329,39 +330,41 @@ func (s *Server) tools() []toolDef {
 				"required": []string{"channel"},
 			},
 		},
-		{
-			Name:        "slack_react",
-			Description: "Add or remove an emoji reaction on a Slack message.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"channel": map[string]any{"type": "string"},
-					"ts":      map[string]any{"type": "string", "description": "Message timestamp"},
-					"emoji":   map[string]any{"type": "string", "description": "Emoji shortcode without colons (e.g. thumbsup, eyes, white_check_mark)"},
-					"remove":  map[string]any{"type": "boolean"},
-					"team_id": map[string]any{"type": "string"},
-				},
-				"required": []string{"channel", "ts", "emoji"},
-			},
-		},
 	}
 
 	if s.opts.AllowSend {
-		defs = append(defs, toolDef{
-			Name:        "slack_send",
-			Description: "Send a Slack message or thread reply immediately (enabled because --allow-send was passed). Prefer slack_stage_draft unless the user explicitly asked to send.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"channel":   map[string]any{"type": "string"},
-					"text":      map[string]any{"type": "string"},
-					"thread_ts": map[string]any{"type": "string"},
-					"broadcast": map[string]any{"type": "boolean"},
-					"team_id":   map[string]any{"type": "string"},
+		defs = append(defs,
+			toolDef{
+				Name:        "slack_react",
+				Description: "Add or remove an emoji reaction on a Slack message (enabled because --allow-send was passed).",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"channel": map[string]any{"type": "string"},
+						"ts":      map[string]any{"type": "string", "description": "Message timestamp"},
+						"emoji":   map[string]any{"type": "string", "description": "Emoji shortcode without colons (e.g. thumbsup, eyes, white_check_mark)"},
+						"remove":  map[string]any{"type": "boolean"},
+						"team_id": map[string]any{"type": "string"},
+					},
+					"required": []string{"channel", "ts", "emoji"},
 				},
-				"required": []string{"channel", "text"},
 			},
-		})
+			toolDef{
+				Name:        "slack_send",
+				Description: "Send a Slack message or thread reply immediately (enabled because --allow-send was passed). Prefer slack_stage_draft unless the user explicitly asked to send.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"channel":   map[string]any{"type": "string"},
+						"text":      map[string]any{"type": "string"},
+						"thread_ts": map[string]any{"type": "string"},
+						"broadcast": map[string]any{"type": "boolean"},
+						"team_id":   map[string]any{"type": "string"},
+					},
+					"required": []string{"channel", "text"},
+				},
+			},
+		)
 	}
 	return defs
 }
@@ -573,6 +576,9 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		return marshal(res, err)
 
 	case "slack_react":
+		if !s.opts.AllowSend {
+			return "error: slack_react is disabled by default for safety. Start the MCP server with `slack-rex mcp --allow-send` to allow reactions.", true
+		}
 		var args rpc.ReactParams
 		if err := json.Unmarshal(rawArgs, &args); err != nil || args.Channel == "" || args.TS == "" || args.Emoji == "" {
 			return "error: channel, ts, and emoji are required", true

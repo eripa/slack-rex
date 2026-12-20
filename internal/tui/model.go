@@ -109,6 +109,7 @@ func indexOfTS(msgs []store.Message, ts string) int {
 // Tea messages for async RPC results & live daemon events.
 type (
 	bootstrapMsg struct {
+		teamID        string
 		status        rpc.StatusResult
 		cfg           config.Config
 		hasCfg        bool
@@ -122,6 +123,7 @@ type (
 		err           error
 	}
 	presenceLoadedMsg struct {
+		teamID   string
 		presence map[string]string
 	}
 	messagesLoadedMsg struct {
@@ -199,10 +201,11 @@ type (
 		err  error
 	}
 	customEmojiReadyMsg struct {
-		name  string
-		txSeq string
-		grid  string
-		err   error
+		teamID string
+		name   string
+		txSeq  string
+		grid   string
+		err    error
 	}
 	avatarReadyMsg struct {
 		url string
@@ -388,6 +391,7 @@ type Model struct {
 	acDismissedAt      int
 	acDismissedTrigger byte
 	composerWireMap    map[string]string
+	composerWireCounts map[string]int
 	cfg                config.Config
 	cfgLoaded          bool
 	svcInfo            service.Info
@@ -487,6 +491,7 @@ func NewModel(opts Options) *Model {
 		sidebarFilter:      sf,
 		acDismissedAt:      -1,
 		composerWireMap:    make(map[string]string),
+		composerWireCounts: make(map[string]int),
 		inlineImages:       make(map[string]*inlineImageState),
 		avatars:            make(map[string]*avatarState),
 		emojiImgLoading:    make(map[string]bool),
@@ -528,7 +533,7 @@ func (m *Model) Close() {
 
 func (m *Model) Init() tea.Cmd {
 	return tea.Batch(
-		m.loadBootstrapCmd(),
+		m.loadBootstrapCmd(m.activeTeam),
 		m.subscribeDaemonCmd(),
 	)
 }
@@ -585,33 +590,34 @@ func (m *Model) windowTitle() string {
 	return prefix
 }
 
-func (m *Model) loadBootstrapCmd() tea.Cmd {
+func (m *Model) loadBootstrapCmd(team string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
 		defer cancel()
 
 		var st rpc.StatusResult
 		if err := m.client.Call(ctx, "status", nil, &st); err != nil {
-			return bootstrapMsg{err: err}
+			return bootstrapMsg{teamID: team, err: err}
 		}
 		var chans []store.Channel
-		_ = m.client.Call(ctx, "channels", rpc.ChannelsParams{TeamID: m.activeTeam}, &chans)
+		_ = m.client.Call(ctx, "channels", rpc.ChannelsParams{TeamID: team}, &chans)
 		var users []store.User
-		_ = m.client.Call(ctx, "users", rpc.UsersParams{TeamID: m.activeTeam}, &users)
+		_ = m.client.Call(ctx, "users", rpc.UsersParams{TeamID: team}, &users)
 		var presence map[string]string
-		_ = m.client.Call(ctx, "presence", rpc.UsersParams{TeamID: m.activeTeam}, &presence)
+		_ = m.client.Call(ctx, "presence", rpc.UsersParams{TeamID: team}, &presence)
 		var emojis []store.CustomEmoji
-		_ = m.client.Call(ctx, "emojis", rpc.UsersParams{TeamID: m.activeTeam}, &emojis)
+		_ = m.client.Call(ctx, "emojis", rpc.UsersParams{TeamID: team}, &emojis)
 		var inbox []store.InboxItem
-		_ = m.client.Call(ctx, "inbox", rpc.InboxParams{TeamID: m.activeTeam}, &inbox)
+		_ = m.client.Call(ctx, "inbox", rpc.InboxParams{TeamID: team}, &inbox)
 		var unreadThreads []store.UnreadThread
-		_ = m.client.Call(ctx, "unread_threads", rpc.InboxParams{TeamID: m.activeTeam}, &unreadThreads)
+		_ = m.client.Call(ctx, "unread_threads", rpc.InboxParams{TeamID: team}, &unreadThreads)
 		var drafts []store.Draft
-		_ = m.client.Call(ctx, "draft_list", rpc.ChannelsParams{TeamID: m.activeTeam}, &drafts)
+		_ = m.client.Call(ctx, "draft_list", rpc.ChannelsParams{TeamID: team}, &drafts)
 		cfg := config.DefaultConfig()
 		hasCfg := m.client.Call(ctx, "config_get", nil, &cfg) == nil
 
 		return bootstrapMsg{
+			teamID:        team,
 			status:        st,
 			cfg:           cfg,
 			hasCfg:        hasCfg,
@@ -626,15 +632,15 @@ func (m *Model) loadBootstrapCmd() tea.Cmd {
 	}
 }
 
-func (m *Model) loadPresenceCmd() tea.Cmd {
+func (m *Model) loadPresenceCmd(team string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
 		defer cancel()
 		var presence map[string]string
-		if err := m.client.Call(ctx, "presence", rpc.UsersParams{TeamID: m.activeTeam}, &presence); err != nil {
+		if err := m.client.Call(ctx, "presence", rpc.UsersParams{TeamID: team}, &presence); err != nil {
 			return nil
 		}
-		return presenceLoadedMsg{presence: presence}
+		return presenceLoadedMsg{teamID: team, presence: presence}
 	}
 }
 
@@ -1085,6 +1091,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.statusLine = "Start daemon with `slack-rex daemon` and press r to retry"
 			return m, nil
 		}
+		if msg.teamID != "" && m.activeTeam != "" && msg.teamID != m.activeTeam {
+			return m, nil
+		}
+		SetActiveEmojiTeam(m.activeTeam)
 		m.errLine = ""
 		m.workspaces = msg.status.Workspaces
 		m.daemonVersion = msg.status.Version
@@ -1360,9 +1370,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case agentHandoffExitMsg:
 		if msg.err != nil {
-			return m, tea.Batch(m.loadBootstrapCmd(), m.setError("Agent exited: "+msg.err.Error()))
+			return m, tea.Batch(m.loadBootstrapCmd(m.activeTeam), m.setError("Agent exited: "+msg.err.Error()))
 		}
-		return m, m.loadBootstrapCmd()
+		return m, m.loadBootstrapCmd(m.activeTeam)
 
 	case triageLoadedMsg:
 		return m, m.handleTriageLoaded(msg)
@@ -1401,7 +1411,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, m.setStatus(msg.status))
 		}
 		if msg.reInbox {
-			cmds = append(cmds, m.loadBootstrapCmd())
+			cmds = append(cmds, m.loadBootstrapCmd(m.activeTeam))
 		}
 		if msg.reload && m.activeChan != nil {
 			cmds = append(cmds, m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, false))
@@ -1463,9 +1473,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.setStatus(fmt.Sprintf("📎 Screenshot attached from clipboard (%s) — press Enter to upload", filepath.Base(msg.path)))
 
 	case customEmojiReadyMsg:
-		delete(m.emojiImgLoading, msg.name)
+		delete(m.emojiImgLoading, emojiTeamKey(msg.teamID, msg.name))
 		if msg.err == nil && msg.txSeq != "" && msg.grid != "" {
-			SetCustomEmojiGlyph(msg.name, msg.grid)
+			SetCustomEmojiGlyphForTeam(msg.teamID, msg.name, msg.grid)
 			m.msgCacheRev++
 			return m, tea.Raw(msg.txSeq)
 		}
@@ -1498,7 +1508,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		})
 
 	case daemonReconnectTickMsg:
-		return m, tea.Batch(m.subscribeDaemonCmd(), m.loadBootstrapCmd())
+		return m, tea.Batch(m.subscribeDaemonCmd(), m.loadBootstrapCmd(m.activeTeam))
 
 	case selfUpdateResultMsg:
 		if msg.err != nil {
@@ -1512,6 +1522,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.setStatus(fmt.Sprintf("Updated to %s & restarted daemon — reopen TUI to load new UI", msg.res.LatestVersion))
 
 	case presenceLoadedMsg:
+		if msg.teamID != "" && m.activeTeam != "" && msg.teamID != m.activeTeam {
+			return m, nil
+		}
 		if msg.presence != nil {
 			m.presenceByUser = msg.presence
 			m.rebuildSidebarRows()
@@ -1524,9 +1537,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		ev := msg.ev
 		switch ev.Type {
 		case "presence_changed":
-			cmds = append(cmds, m.loadPresenceCmd())
+			cmds = append(cmds, m.loadPresenceCmd(m.activeTeam))
 		case "connected":
-			cmds = append(cmds, m.loadBootstrapCmd())
+			cmds = append(cmds, m.loadBootstrapCmd(m.activeTeam))
 			if m.activeChan != nil {
 				cmds = append(cmds, m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, true))
 				if m.threadOpen && m.threadTS != "" {
@@ -1534,7 +1547,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		case "inbox_changed", "auth_error", "draft_changed", "update_available", "users_changed", "zen_changed":
-			cmds = append(cmds, m.loadBootstrapCmd())
+			cmds = append(cmds, m.loadBootstrapCmd(m.activeTeam))
 			if m.triageMode && ev.Type == "inbox_changed" {
 				cmds = append(cmds, m.loadTriageCmd())
 			}
@@ -2129,7 +2142,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.sidebarIdx++
 			}
 			return m, nil
-		case "up", "ctrl+p", "ctrl+k":
+		case "up", "ctrl+p":
 			if m.sidebarIdx > 0 {
 				m.sidebarIdx--
 			}
@@ -2299,7 +2312,8 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.navigateForward()
 	case "w":
 		m.cycleWorkspace()
-		return m, m.loadBootstrapCmd()
+		SetActiveEmojiTeam(m.activeTeam)
+		return m, m.loadBootstrapCmd(m.activeTeam)
 	case "r":
 		cmds := []tea.Cmd{
 			m.setStatus("Syncing with Slack…"),
@@ -2309,7 +2323,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				_ = m.client.Call(ctx, "sync", nil, nil)
 				return actionResultMsg{status: "Synced", reInbox: true}
 			},
-			m.loadBootstrapCmd(),
+			m.loadBootstrapCmd(m.activeTeam),
 		}
 		if m.activeChan != nil {
 			cmds = append(cmds, m.loadMessagesCmd(m.activeChan.TeamID, m.activeChan.ID, true))
@@ -2609,6 +2623,23 @@ func (m *Model) selectedMessage() *store.Message {
 	return nil
 }
 
+// safePreviewExts allowlists non-executable media and document extensions that are
+// safe to hand to the OS opener (open / xdg-open) from remote Slack attachments.
+var safePreviewExts = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".bmp": true, ".tif": true, ".tiff": true, ".heic": true, ".heif": true,
+	".pdf": true, ".txt": true, ".md": true, ".csv": true, ".tsv": true,
+	".json": true, ".yaml": true, ".yml": true, ".log": true, ".rtf": true,
+	".mp4": true, ".mov": true, ".m4v": true, ".webm": true,
+	".mp3": true, ".wav": true, ".m4a": true, ".ogg": true, ".flac": true,
+	".doc": true, ".docx": true, ".xls": true, ".xlsx": true, ".ppt": true, ".pptx": true,
+}
+
+func isSafePreviewFilename(name string) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(name)))
+	return safePreviewExts[ext]
+}
+
 func (m *Model) openSelectedMediaCmd(msg store.Message) tea.Cmd {
 	if len(msg.Files) > 0 && m.activeChan != nil {
 		f := msg.Files[0]
@@ -2622,6 +2653,7 @@ func (m *Model) openSelectedMediaCmd(msg store.Message) tea.Cmd {
 			if f.ID != "" {
 				fname = "full-" + f.ID + "-" + fname
 			}
+			safeToOpen := isSafePreviewFilename(f.Name)
 			return func() tea.Msg {
 				ctx, cancel := context.WithTimeout(m.ctx, 60*time.Second)
 				defer cancel()
@@ -2633,8 +2665,13 @@ func (m *Model) openSelectedMediaCmd(msg store.Message) tea.Cmd {
 				}, &res); err != nil {
 					return actionResultMsg{err: err}
 				}
+				if !safeToOpen {
+					return actionResultMsg{
+						status: "Downloaded " + rex.SanitizeTerminalText(f.Name) + " to " + res.Path + " (refused auto-open for non-previewable file type)",
+					}
+				}
 				err := rex.Open(res.Path)
-				return actionResultMsg{status: "Opened " + f.Name + " (" + res.Path + ")", err: err}
+				return actionResultMsg{status: "Opened " + rex.SanitizeTerminalText(f.Name) + " (" + res.Path + ")", err: err}
 			}
 		}
 	}
@@ -2657,6 +2694,7 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 	rawVal := strings.TrimSpace(m.composer.Value())
 	text := m.expandComposerWireTokens(rawVal)
 	m.composerWireMap = make(map[string]string)
+	m.composerWireCounts = make(map[string]int)
 	m.clearComposerAutocomplete()
 	ch := *m.activeChan
 	tts := ""
@@ -2746,10 +2784,65 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 	})
 }
 
+// splitCommandWords splits a shell-style command string (e.g. `code --wait` or
+// `"/Applications/Sublime Text.app/Contents/SharedSupport/bin/subl" -w`) into argv tokens.
+func splitCommandWords(s string) []string {
+	var args []string
+	var cur strings.Builder
+	var quote rune
+	escaped := false
+	inToken := false
+
+	for _, r := range s {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			inToken = true
+			continue
+		}
+		if r == '\\' && quote != '\'' {
+			escaped = true
+			inToken = true
+			continue
+		}
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		if r == '\'' || r == '"' {
+			quote = r
+			inToken = true
+			continue
+		}
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			continue
+		}
+		cur.WriteRune(r)
+		inToken = true
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args
+}
+
 func (m *Model) openExternalEditorCmd() tea.Cmd {
-	editor := os.Getenv("EDITOR")
+	editor := strings.TrimSpace(os.Getenv("EDITOR"))
 	if editor == "" {
 		editor = "vi"
+	}
+	parts := splitCommandWords(editor)
+	if len(parts) == 0 {
+		parts = []string{"vi"}
 	}
 	tmp, err := os.CreateTemp("", "slack-rex-*.md")
 	if err != nil {
@@ -2759,7 +2852,7 @@ func (m *Model) openExternalEditorCmd() tea.Cmd {
 	_ = tmp.Close()
 	path := tmp.Name()
 
-	cmd := exec.Command(editor, path)
+	cmd := exec.Command(parts[0], append(parts[1:], path)...)
 	return tea.ExecProcess(cmd, func(err error) tea.Msg {
 		defer os.Remove(path)
 		if err != nil {
@@ -3357,18 +3450,19 @@ func (m *Model) queueCustomEmojisCmd(teamID string, names []string) tea.Cmd {
 	var cmds []tea.Cmd
 	for _, rawName := range names {
 		name := strings.ToLower(rawName)
-		if HasCustomEmojiGlyph(name) || m.emojiImgLoading[name] {
+		key := emojiTeamKey(teamID, name)
+		if HasCustomEmojiGlyphForTeam(teamID, name) || m.emojiImgLoading[key] {
 			continue
 		}
-		imgURL := CustomEmojiURL(name)
+		imgURL := CustomEmojiURLForTeam(teamID, name)
 		if imgURL == "" {
 			continue
 		}
-		m.emojiImgLoading[name] = true
+		m.emojiImgLoading[key] = true
 		id := m.nextImageID
 		m.nextImageID++
 		tID := teamID
-		fname := "emoji-" + strings.ReplaceAll(name, "/", "_")
+		fname := "emoji-" + tID + "-" + strings.ReplaceAll(name, "/", "_")
 		cmds = append(cmds, func() tea.Msg {
 			ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
 			defer cancel()
@@ -3378,15 +3472,15 @@ func (m *Model) queueCustomEmojisCmd(teamID string, names []string) tea.Cmd {
 				URL:      imgURL,
 				Filename: fname,
 			}, &res); err != nil {
-				return customEmojiReadyMsg{name: name, err: err}
+				return customEmojiReadyMsg{teamID: tID, name: name, err: err}
 			}
 			pngBytes, err := PrepareEmojiPNG(res.Path)
 			if err != nil {
-				return customEmojiReadyMsg{name: name, err: err}
+				return customEmojiReadyMsg{teamID: tID, name: name, err: err}
 			}
 			txSeq := rex.EncodeKittyVirtualPNG(id, pngBytes, 2, 1)
 			grid := rex.RenderKittyPlaceholderGrid(id, 2, 1)
-			return customEmojiReadyMsg{name: name, txSeq: txSeq, grid: grid}
+			return customEmojiReadyMsg{teamID: tID, name: name, txSeq: txSeq, grid: grid}
 		})
 	}
 	if len(cmds) == 0 {

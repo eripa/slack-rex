@@ -18,7 +18,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/kvkenyon/slack-rex/internal/rex"
 	"github.com/kvkenyon/slack-rex/internal/store"
@@ -356,14 +355,40 @@ func splitShellPaths(s string) []string {
 	return tokens
 }
 
+// clipboardTempDir returns a user-private directory for clipboard screenshots,
+// avoiding predictable shared paths under /tmp on Linux.
+func clipboardTempDir() (string, error) {
+	if runtime.GOOS != "darwin" {
+		if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {
+			dir := filepath.Join(xdg, "slack-rex-clip")
+			if err := os.MkdirAll(dir, 0o700); err == nil {
+				if err := os.Chmod(dir, 0o700); err == nil {
+					return dir, nil
+				}
+			}
+		}
+		return os.MkdirTemp("", "slack-rex-clip-*")
+	}
+	return os.MkdirTemp("", "slack-rex-clip-*")
+}
+
 // SaveClipboardImage grabs a screenshot or image currently on the macOS or Linux clipboard
-// and writes it to a temporary PNG file.
+// and writes it to a unique, exclusively created temporary PNG file.
 func SaveClipboardImage() (string, error) {
-	dir := filepath.Join(os.TempDir(), "slack-rex-clip")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	dir, err := clipboardTempDir()
+	if err != nil {
 		return "", err
 	}
-	outPath := filepath.Join(dir, fmt.Sprintf("screenshot-%s.png", time.Now().Format("150405")))
+	f, err := os.CreateTemp(dir, "screenshot-*.png")
+	if err != nil {
+		return "", err
+	}
+	outPath := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(outPath)
+		return "", err
+	}
 
 	if runtime.GOOS != "darwin" {
 		// Linux Wayland (wl-paste) or X11 (xclip) clipboard PNG extraction.
@@ -374,16 +399,29 @@ func SaveClipboardImage() (string, error) {
 		} else if _, lerr := exec.LookPath("xclip"); lerr == nil {
 			data, err = exec.Command("xclip", "-selection", "clipboard", "-t", "image/png", "-o").Output()
 		} else {
+			_ = f.Close()
+			_ = os.Remove(outPath)
 			return "", errors.New("install wl-clipboard (Wayland) or xclip (X11) for clipboard image paste, or drag-and-drop a file")
 		}
 		if err != nil || len(data) == 0 {
+			_ = f.Close()
+			_ = os.Remove(outPath)
 			return "", errors.New("no PNG image found on clipboard (or drag-and-drop a file onto the pane)")
 		}
-		if err := os.WriteFile(outPath, data, 0o600); err != nil {
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			_ = os.Remove(outPath)
+			return "", err
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(outPath)
 			return "", err
 		}
 		return outPath, nil
 	}
+
+	// Close the pre-created exclusive file so osascript can write PNG bytes into it.
+	_ = f.Close()
 
 	// Try PNG directly from macOS pasteboard (what macOS screenshots produce).
 	script := fmt.Sprintf(`try
@@ -405,7 +443,13 @@ end try`, outPath)
 	_ = os.Remove(outPath)
 
 	// Fallback: TIFF on clipboard converted via macOS `sips` to PNG.
-	tiffPath := strings.TrimSuffix(outPath, ".png") + ".tiff"
+	tiffFile, terr := os.CreateTemp(dir, "screenshot-*.tiff")
+	if terr != nil {
+		return "", errors.New("no image found on clipboard (take a screenshot with Cmd+Ctrl+Shift+4, or drag a file onto the pane)")
+	}
+	tiffPath := tiffFile.Name()
+	_ = tiffFile.Chmod(0o600)
+	_ = tiffFile.Close()
 	tiffScript := fmt.Sprintf(`try
 	set imgData to the clipboard as «class TIFF»
 	set f to open for access POSIX file %q with write permission

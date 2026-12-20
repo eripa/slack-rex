@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -67,25 +68,11 @@ func Resolve(ctx context.Context, cfg Config) (Provider, string) {
 			p.client = cfg.HTTPClient
 		}
 		return p, ""
-	default: // "auto"
+	default: // "auto" — local Ollama only; external cloud providers require explicit opt-in
 		if p, err := detectOllama(ctx, cfg.BaseURL, cfg.Model, cfg.HTTPClient); err == nil {
 			return p, ""
 		}
-		if key := strings.TrimSpace(os.Getenv("OPENAI_API_KEY")); key != "" {
-			p := NewOpenAI(key, cfg.Model, cfg.BaseURL)
-			if cfg.HTTPClient != nil {
-				p.client = cfg.HTTPClient
-			}
-			return p, ""
-		}
-		if key := geminiKey(); key != "" {
-			p := NewGemini(key, cfg.Model, cfg.BaseURL)
-			if cfg.HTTPClient != nil {
-				p.client = cfg.HTTPClient
-			}
-			return p, ""
-		}
-		return nil, "Enable semantic search: run `ollama pull nomic-embed-text` or set OPENAI_API_KEY / GEMINI_API_KEY"
+		return nil, "Enable semantic search: run `ollama pull nomic-embed-text` for local embeddings, or explicitly select openai/gemini in Settings"
 	}
 }
 
@@ -207,6 +194,10 @@ func detectOllama(ctx context.Context, baseURL, modelOverride string, hc *http.C
 	baseURL = strings.TrimRight(baseURL, "/")
 	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
 		baseURL = "http://" + baseURL
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid OLLAMA_HOST %q", baseURL)
 	}
 
 	probeClient := hc
@@ -416,12 +407,13 @@ func (p *GeminiProvider) Embed(ctx context.Context, texts []string) ([][]float32
 		}
 	}
 	payload, _ := json.Marshal(map[string]any{"requests": reqs})
-	endpoint := fmt.Sprintf("%s/models/%s:batchEmbedContents?key=%s", p.baseURL, p.model, p.apiKey)
+	endpoint := fmt.Sprintf("%s/models/%s:batchEmbedContents", p.baseURL, p.model)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", p.apiKey)
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil, err

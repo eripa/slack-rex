@@ -3,7 +3,6 @@ package tui
 import (
 	"fmt"
 	"net/url"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -37,7 +36,7 @@ func RenderMrkdwn(text string, users map[string]store.User, channels map[string]
 // (bold, italic, inline code, fenced code blocks, blockquotes, Unicode emojis,
 // highlighted mentions/channels, and compact OSC 8 clickable links).
 func RenderMrkdwnStyled(text string, users map[string]store.User, channels map[string]store.Channel, enableOSC8 bool, styles *themeStyles) string {
-	s := text
+	s := rex.SanitizeTerminalText(text)
 	s = strings.ReplaceAll(s, "&amp;", "&")
 	s = strings.ReplaceAll(s, "&lt;", "<")
 	s = strings.ReplaceAll(s, "&gt;", ">")
@@ -176,7 +175,7 @@ func renderInlineLine(line string, users map[string]store.User, channels map[str
 		} else if u, ok := users[uid]; ok {
 			name = u.BestName()
 		}
-		tag := "@" + name
+		tag := "@" + rex.SanitizeTerminalText(name)
 		if styles != nil {
 			return styles.mentionText.Render(tag)
 		}
@@ -196,7 +195,7 @@ func renderInlineLine(line string, users map[string]store.User, channels map[str
 				name = strings.TrimPrefix(c.DisplayName, "#")
 			}
 		}
-		tag := "#" + name
+		tag := "#" + rex.SanitizeTerminalText(name)
 		if styles != nil {
 			return styles.channelText.Render(tag)
 		}
@@ -322,31 +321,7 @@ func FormatReactions(reactions []store.Reaction) string {
 	}
 	parts := make([]string, 0, len(reactions))
 	for _, r := range reactions {
-		parts = append(parts, fmt.Sprintf("%s %d", LookupEmoji(r.Name), r.Count))
+		parts = append(parts, fmt.Sprintf("%s %d", rex.SanitizeTerminalText(LookupEmoji(r.Name)), r.Count))
 	}
 	return strings.Join(parts, "   ")
-}
-
-// DetectDroppedFile checks whether input looks like a local file path dropped/pasted
-// by Rex (drag-and-drop, pane.insert_file, or iOS pane.insert_photo).
-func DetectDroppedFile(input string) (string, bool) {
-	trimmed := strings.TrimSpace(input)
-	if trimmed == "" || strings.Contains(trimmed, "\n") {
-		return "", false
-	}
-	trimmed = strings.Trim(trimmed, `"'`)
-	trimmed = strings.ReplaceAll(trimmed, `\ `, " ")
-	if !strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "~") {
-		return "", false
-	}
-	if strings.HasPrefix(trimmed, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			trimmed = home + trimmed[1:]
-		}
-	}
-	info, err := os.Stat(trimmed)
-	if err != nil || info.IsDir() {
-		return "", false
-	}
-	return trimmed, true
 }

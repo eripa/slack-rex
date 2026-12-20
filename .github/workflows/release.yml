@@ -108,11 +108,16 @@ jobs:
         if: steps.ver.outputs.skip != 'true'
         env:
           TAG: ${{ steps.ver.outputs.tag }}
+          RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           mkdir -p dist
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w -X github.com/kvkenyon/slack-rex/internal/version.Version=${TAG} -X github.com/kvkenyon/slack-rex/internal/version.Commit=${GITHUB_SHA} -X github.com/kvkenyon/slack-rex/internal/version.Date=${BUILD_DATE}"
+          if [[ -n "${RELEASE_PUBLIC_KEY:-}" ]]; then
+            LDFLAGS="${LDFLAGS} -X github.com/kvkenyon/slack-rex/internal/updater.ReleasePublicKey=${RELEASE_PUBLIC_KEY}"
+          fi
           for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
             GOOS="${target%/*}"
             GOARCH="${target#*/}"
@@ -124,6 +129,9 @@ jobs:
             rm -rf "$STAGE"
           done
           (cd dist && sha256sum *.tar.gz > checksums.txt)
+          if [[ -n "${RELEASE_SIGNING_KEY:-}" ]]; then
+            go run scripts/sign-release.go sign dist/checksums.txt dist/checksums.txt.sig
+          fi
           sh scripts/gen-formula.sh "$TAG" dist/checksums.txt dist/slack-rex.rb
 
       - name: Push release tag
