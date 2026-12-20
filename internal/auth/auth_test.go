@@ -1,9 +1,136 @@
 package auth
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
+
+func TestNewDefaultStoreSelection(t *testing.T) {
+	t.Parallel()
+
+	str := func(s string) *string { return &s }
+	cases := []struct {
+		name         string
+		home         *string
+		noKeychain   *string
+		wantKeychain bool // on darwin; non-darwin always selects FileStore
+	}{
+		{"home set, no opt-out", str("/tmp/srx-poc-home-rep1"), nil, true},
+		{"home set, empty opt-out", str("/tmp/srx-poc-home-rep2"), str(""), true},
+		{"default no env", nil, nil, true},
+		{"explicit opt-out", nil, str("1"), false},
+		{"home with explicit opt-out", str("/tmp/srx-poc-home-control"), str("1"), false},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fallback := filepath.Join(t.TempDir(), "credentials.json")
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatalf("os.Executable: %v", err)
+			}
+			cmd := exec.Command(exe, "-test.run=^TestNewDefaultStoreHelper$")
+			cmd.Env = storeTestEnv(tc.home, tc.noKeychain, fallback)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("helper failed: %v\n%s", err, out)
+			}
+			got := parseStoreObservation(t, string(out))
+
+			wantKeychain := tc.wantKeychain && runtime.GOOS == "darwin"
+			if got.Keychain() != wantKeychain {
+				t.Fatalf("NewDefaultStore selected %s, want keychain=%v", got.Type, wantKeychain)
+			}
+			if got.Fallback != fallback {
+				t.Fatalf("fallback path = %q, want %q", got.Fallback, fallback)
+			}
+		})
+	}
+}
+
+// TestNewDefaultStoreHelper runs NewDefaultStore in a dedicated process so the
+// parallel table test can vary environment variables without racing.
+func TestNewDefaultStoreHelper(t *testing.T) {
+	if os.Getenv("SLACK_REX_TEST_STORE_HELPER") != "1" {
+		return
+	}
+	fallback := os.Getenv("SLACK_REX_TEST_STORE_FALLBACK")
+	store := NewDefaultStore(fallback)
+	var obs storeObservation
+	switch s := store.(type) {
+	case *KeychainStore:
+		obs.Type = "keychain"
+		if s.fallbackFile != nil {
+			obs.Fallback = s.fallbackFile.path
+		}
+	case *FileStore:
+		obs.Type = "file"
+		obs.Fallback = s.path
+	default:
+		t.Fatalf("unexpected store type %T", store)
+	}
+	data, err := json.Marshal(obs)
+	if err != nil {
+		t.Fatalf("marshal observation: %v", err)
+	}
+	fmt.Printf("PATCH_STORE %s\n", data)
+}
+
+type storeObservation struct {
+	Type     string `json:"type"`
+	Fallback string `json:"fallback"`
+}
+
+func (o storeObservation) Keychain() bool { return o.Type == "keychain" }
+
+func parseStoreObservation(t *testing.T, out string) storeObservation {
+	t.Helper()
+	const prefix = "PATCH_STORE "
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		var obs storeObservation
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, prefix)), &obs); err != nil {
+			t.Fatalf("parse helper output: %v\n%s", err, out)
+		}
+		return obs
+	}
+	t.Fatalf("helper produced no store observation:\n%s", out)
+	return storeObservation{}
+}
+
+func storeTestEnv(home, noKeychain *string, fallback string) []string {
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "SLACK_REX_HOME=") ||
+			strings.HasPrefix(kv, "SLACK_REX_NO_KEYCHAIN=") ||
+			strings.HasPrefix(kv, "SLACK_REX_TEST_STORE_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	if home != nil {
+		env = append(env, "SLACK_REX_HOME="+*home)
+	}
+	if noKeychain != nil {
+		env = append(env, "SLACK_REX_NO_KEYCHAIN="+*noKeychain)
+	}
+	return append(env,
+		"SLACK_REX_TEST_STORE_HELPER=1",
+		"SLACK_REX_TEST_STORE_FALLBACK="+fallback,
+	)
+}
 
 func TestExtractFromCurl(t *testing.T) {
 	curl := `curl 'https://myteam.slack.com/api/client.counts' \

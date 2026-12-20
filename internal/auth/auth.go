@@ -37,9 +37,11 @@ type Store interface {
 }
 
 // NewDefaultStore returns a macOS Keychain store when running normally on macOS,
-// or a 0600 file store when SLACK_REX_HOME is overridden or on non-macOS systems.
+// or a 0600 file store when explicitly opted out with SLACK_REX_NO_KEYCHAIN or on
+// non-macOS systems. SLACK_REX_HOME only selects file paths and never downgrades
+// the credential store.
 func NewDefaultStore(fallbackPath string) Store {
-	if runtime.GOOS == "darwin" && os.Getenv("SLACK_REX_HOME") == "" && os.Getenv("SLACK_REX_NO_KEYCHAIN") == "" {
+	if runtime.GOOS == "darwin" && os.Getenv("SLACK_REX_NO_KEYCHAIN") == "" {
 		return &KeychainStore{
 			service:      keychainService,
 			fallbackFile: &FileStore{path: fallbackPath},
