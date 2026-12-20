@@ -218,7 +218,7 @@ func (c *Client) applyHeaders(req *http.Request) {
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Cookie", "d="+url.QueryEscape(c.cookie))
 	req.Header.Set("Origin", "https://app.slack.com")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Slack/4.41.0 Chrome/130.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", UserAgent())
 }
 
 func truncate(s string, n int) string {
@@ -1246,10 +1246,13 @@ func isSlackAuthHost(rawURL string) bool {
 	return host == "slack.com" || strings.HasSuffix(host, ".slack.com")
 }
 
+const maxDownloadFileSize = 100 << 20 // 100 MiB safety cap for attachment downloads
+
 // DownloadFile downloads a Slack file or public CDN image URL to destPath.
-// Session credentials are sent only to *.slack.com hosts.
+// Session credentials are sent only to *.slack.com hosts, and response size is capped.
 func (c *Client) DownloadFile(ctx context.Context, rawURL, destPath string) error {
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -1259,7 +1262,7 @@ func (c *Client) DownloadFile(ctx context.Context, rawURL, destPath string) erro
 	if isSlackAuthHost(rawURL) {
 		c.applyHeaders(req)
 	} else {
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Slack/4.41.0 Chrome/130.0.0.0 Safari/537.36")
+		req.Header.Set("User-Agent", UserAgent())
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -1269,20 +1272,41 @@ func (c *Client) DownloadFile(ctx context.Context, rawURL, destPath string) erro
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("download %s: HTTP %d", rawURL, resp.StatusCode)
 	}
-	tmp := destPath + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if resp.ContentLength > maxDownloadFileSize {
+		return fmt.Errorf("download %s: file size %d exceeds %d byte limit", rawURL, resp.ContentLength, maxDownloadFileSize)
+	}
+	f, err := os.CreateTemp(dir, ".download-*.tmp")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
 		return err
+	}
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxDownloadFileSize+1))
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
+	if n > maxDownloadFileSize {
+		_ = f.Close()
+		return fmt.Errorf("download %s: exceeded %d byte limit", rawURL, maxDownloadFileSize)
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, destPath)
+	if err := os.Rename(tmp, destPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // GetWebSocketURL resolves the real-time WebSocket URL for this workspace session.

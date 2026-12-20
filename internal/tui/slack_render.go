@@ -114,7 +114,7 @@ func renderAttachment(att store.Attachment, users map[string]store.User, channel
 	if att.Title != "" {
 		var title string
 		if att.TitleLink != "" {
-			title = rex.Hyperlink(att.TitleLink, styles.renderLink(ReplaceEmojis(att.Title), true))
+			title = rex.Hyperlink(att.TitleLink, styles.renderLink(ReplaceEmojis(rex.SanitizeTerminalText(att.Title)), true))
 		} else {
 			// Slack bots like GitHub often embed <url|label> mrkdwn directly inside attachment.title!
 			title = styles.bold.Render(RenderMrkdwnStyled(att.Title, users, channels, true, styles))
@@ -182,7 +182,7 @@ func renderAttachmentFields(fields []store.AttachmentField, users map[string]sto
 func renderOneField(f store.AttachmentField, users map[string]store.User, channels map[string]store.Channel, styles *themeStyles, width int) string {
 	var parts []string
 	if f.Title != "" {
-		parts = append(parts, styles.bold.Render(ReplaceEmojis(f.Title)))
+		parts = append(parts, styles.bold.Render(ReplaceEmojis(rex.SanitizeTerminalText(f.Title))))
 	}
 	if f.Value != "" {
 		parts = append(parts, lipgloss.NewStyle().Width(width).Render(RenderMrkdwnStyled(f.Value, users, channels, true, styles)))
@@ -213,7 +213,7 @@ func renderTextObj(t *textObj, users map[string]store.User, channels map[string]
 		return ""
 	}
 	if t.Type == "plain_text" {
-		return ReplaceEmojis(t.Text)
+		return ReplaceEmojis(rex.SanitizeTerminalText(t.Text))
 	}
 	return RenderMrkdwnStyled(t.Text, users, channels, true, styles)
 }
@@ -282,7 +282,7 @@ func renderBlocks(rawBlocks []json.RawMessage, users map[string]store.User, chan
 						ctxParts = append(ctxParts, s)
 					}
 				case "plain_text":
-					if s := ReplaceEmojis(el.Text); s != "" {
+					if s := ReplaceEmojis(rex.SanitizeTerminalText(el.Text)); s != "" {
 						ctxParts = append(ctxParts, s)
 					}
 				}
@@ -317,7 +317,7 @@ func renderBlocks(rawBlocks []json.RawMessage, users map[string]store.User, chan
 			if label == "" {
 				label = "Image"
 			}
-			line := "🖼️ " + ReplaceEmojis(label)
+			line := "🖼️ " + ReplaceEmojis(rex.SanitizeTerminalText(label))
 			if blk.ImageURL != "" {
 				line = rex.Hyperlink(blk.ImageURL, styles.renderLink(line, false))
 			}
@@ -343,9 +343,9 @@ func renderActionElement(raw json.RawMessage, styles *themeStyles) string {
 	}
 	var label string
 	if el.Text != nil && el.Text.Text != "" {
-		label = ReplaceEmojis(el.Text.Text)
+		label = ReplaceEmojis(rex.SanitizeTerminalText(el.Text.Text))
 	} else if el.Placeholder != nil && el.Placeholder.Text != "" {
-		label = ReplaceEmojis(el.Placeholder.Text)
+		label = ReplaceEmojis(rex.SanitizeTerminalText(el.Placeholder.Text))
 	}
 	if label == "" {
 		return ""
@@ -426,7 +426,7 @@ func renderRichTextBlock(elements []json.RawMessage, users map[string]store.User
 					codeBuf.WriteString(sp.Text)
 				}
 			}
-			code := strings.Trim(codeBuf.String(), "\n")
+			code := rex.SanitizeTerminalText(strings.Trim(codeBuf.String(), "\n"))
 			if code != "" {
 				codeW := width - 3
 				if codeW < 12 {
@@ -490,7 +490,7 @@ func renderRichTextSpans(elements []json.RawMessage, users map[string]store.User
 		}
 		switch el.Type {
 		case "text":
-			txt := el.Text
+			txt := rex.SanitizeTerminalText(el.Text)
 			if el.Style != nil && el.Style.Code {
 				b.WriteString(styles.inlineCode.Render("`" + txt + "`"))
 			} else {
@@ -499,15 +499,15 @@ func renderRichTextSpans(elements []json.RawMessage, users map[string]store.User
 			}
 
 		case "link", "attachment_mention":
-			label := el.Text
+			label := rex.SanitizeTerminalText(el.Text)
 			if label == "" {
-				label = shortenURL(el.URL)
+				label = rex.SanitizeTerminalText(shortenURL(el.URL))
 			}
 			if strings.Contains(el.URL, "/huddle/") {
 				label = "🎧 Huddle: " + label
 			}
 			if el.Type == "attachment_mention" && el.ProductName != "" {
-				label = "[" + el.ProductName + "] " + label
+				label = "[" + rex.SanitizeTerminalText(el.ProductName) + "] " + label
 			}
 			styled := styles.renderLink(ReplaceEmojis(label), el.Style != nil && el.Style.Bold)
 			b.WriteString(rex.Hyperlink(el.URL, styled))
@@ -517,21 +517,21 @@ func renderRichTextSpans(elements []json.RawMessage, users map[string]store.User
 			if el.SkinTone >= 2 && el.SkinTone <= 6 {
 				name += fmt.Sprintf("::skin-tone-%d", el.SkinTone)
 			}
-			b.WriteString(LookupEmoji(name))
+			b.WriteString(rex.SanitizeTerminalText(LookupEmoji(name)))
 
 		case "user":
 			name := el.UserID
 			if u, ok := users[el.UserID]; ok {
 				name = u.BestName()
 			}
-			b.WriteString(styles.mentionText.Render("@" + name))
+			b.WriteString(styles.mentionText.Render("@" + rex.SanitizeTerminalText(name)))
 
 		case "usergroup":
 			label := el.UsergroupID
 			if label == "" {
 				label = "group"
 			}
-			b.WriteString(styles.mentionText.Render("@" + label))
+			b.WriteString(styles.mentionText.Render("@" + rex.SanitizeTerminalText(label)))
 
 		case "channel":
 			name := el.ChanID
@@ -542,34 +542,34 @@ func renderRichTextSpans(elements []json.RawMessage, users map[string]store.User
 					name = strings.TrimPrefix(c.DisplayName, "#")
 				}
 			}
-			b.WriteString(styles.channelText.Render("#" + name))
+			b.WriteString(styles.channelText.Render("#" + rex.SanitizeTerminalText(name)))
 
 		case "broadcast":
-			b.WriteString(styles.mentionText.Render("@" + el.Range))
+			b.WriteString(styles.mentionText.Render("@" + rex.SanitizeTerminalText(el.Range)))
 
 		case "date":
 			if el.Fallback != "" {
-				b.WriteString(el.Fallback)
+				b.WriteString(rex.SanitizeTerminalText(el.Fallback))
 			}
 
 		case "color":
 			if el.Value != "" {
-				b.WriteString(styles.inlineCode.Render(el.Value))
+				b.WriteString(styles.inlineCode.Render(rex.SanitizeTerminalText(el.Value)))
 			}
 
 		default:
 			// Future-proof fallback: never drop unknown Slack rich_text spans into blank lines.
 			if el.Text != "" {
-				txt := ReplaceEmojis(el.Text)
+				txt := ReplaceEmojis(rex.SanitizeTerminalText(el.Text))
 				if el.URL != "" {
 					b.WriteString(rex.Hyperlink(el.URL, styles.renderLink(txt, false)))
 				} else {
 					b.WriteString(txt)
 				}
 			} else if el.Fallback != "" {
-				b.WriteString(ReplaceEmojis(el.Fallback))
+				b.WriteString(ReplaceEmojis(rex.SanitizeTerminalText(el.Fallback)))
 			} else if el.URL != "" {
-				b.WriteString(rex.Hyperlink(el.URL, styles.renderLink(shortenURL(el.URL), false)))
+				b.WriteString(rex.Hyperlink(el.URL, styles.renderLink(rex.SanitizeTerminalText(shortenURL(el.URL)), false)))
 			}
 		}
 	}

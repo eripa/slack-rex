@@ -109,7 +109,7 @@ func (s *Stream) connectOnce(ctx context.Context) error {
 	headers := http.Header{}
 	headers.Set("Cookie", "d="+url.QueryEscape(s.client.Cookie()))
 	headers.Set("Origin", "https://app.slack.com")
-	headers.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Slack/4.41.0 Chrome/130.0.0.0 Safari/537.36")
+	headers.Set("User-Agent", UserAgent())
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,

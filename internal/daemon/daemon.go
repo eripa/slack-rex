@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,14 +45,15 @@ type pendingMark struct {
 	timer     *time.Timer
 }
 
-// Daemon owns all Slack workspace connections, SQLite cache, and the local RPC server.
+// Daemon owns all Slack workspace connections, SQLite cache, and the local RPC servers.
 type Daemon struct {
-	paths     config.Paths
-	cfg       config.Config
-	authStore auth.Store
-	store     *store.Store
-	rpcServer *rpc.Server
-	notifier  *notify.Notifier
+	paths       config.Paths
+	cfg         config.Config
+	authStore   auth.Store
+	store       *store.Store
+	rpcServer   *rpc.Server
+	agentServer *rpc.Server
+	notifier    *notify.Notifier
 
 	mu            sync.RWMutex
 	workspaces    map[string]*workspaceRuntime
@@ -79,6 +82,13 @@ func New(paths config.Paths, cfg config.Config, authStore auth.Store, st *store.
 		presence:     make(map[string]string),
 	}
 	d.rpcServer = rpc.NewServer(paths.SocketPath, d.handleRPC)
+	agentSock := paths.AgentSocketPath
+	if agentSock == "" && paths.SocketPath != "" {
+		agentSock = filepath.Join(filepath.Dir(paths.SocketPath), "agent.sock")
+	}
+	if agentSock != "" {
+		d.agentServer = rpc.NewServer(agentSock, d.handleAgentRPC)
+	}
 	return d
 }
 
@@ -163,6 +173,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 						log.Printf("daemon: cloud snapshot failed: %v", err)
 					}
 				}
+			}
+		}()
+	}
+
+	if d.agentServer != nil {
+		go func() {
+			if err := d.agentServer.Serve(runCtx); err != nil && runCtx.Err() == nil {
+				log.Printf("daemon: agent socket server stopped: %v", err)
 			}
 		}()
 	}
@@ -289,10 +307,8 @@ func (d *Daemon) notifyZenComplete(cfg config.Config) {
 }
 
 func (d *Daemon) startWorkspace(ctx context.Context, creds auth.WorkspaceCredentials) {
+	// Standard slack.com/api/ works across workspaces; TeamURL is kept as metadata.
 	cl := slack.NewClient(creds.TeamID, creds.Token, creds.Cookie)
-	if creds.TeamURL != "" {
-		// Standard slack.com/api/ works across workspaces, keeping TeamURL as fallback metadata.
-	}
 	rt := &workspaceRuntime{
 		creds:  creds,
 		client: cl,
@@ -421,10 +437,8 @@ func (d *Daemon) syncCounts(ctx context.Context, rt *workspaceRuntime) {
 			if cc.MentionCount > unread {
 				unread = cc.MentionCount
 			}
+			// Keep DMs tracked via unread_count; Inbox prioritizes dm kind directly.
 			mentions := cc.MentionCount
-			if isDM && cc.DMCount > 0 && mentions == 0 {
-				// Keep DMs tracked via unread_count; Inbox prioritizes dm kind directly.
-			}
 			_ = d.store.UpdateChannelCounts(rt.creds.TeamID, cc.ID, cc.LastRead, cc.Latest, unread, mentions)
 		}
 	}
@@ -807,6 +821,74 @@ func (d *Daemon) getRuntime(teamID string) (*workspaceRuntime, error) {
 	return nil, errors.New("no Slack workspaces configured; run `slack-rex auth` first")
 }
 
+// agentAllowedMethods defines the daemon-enforced policy for agent.sock:
+// read-only inspection, local draft staging, navigation, and read-cursor updates.
+// Direct sends, edits, deletes, reactions, file uploads/downloads, config mutation,
+// cloud sync, and shutdown are strictly rejected on the agent socket.
+var agentAllowedMethods = map[string]bool{
+	"status":           true,
+	"workspaces":       true,
+	"inbox":            true,
+	"triage":           true,
+	"channels":         true,
+	"users":            true,
+	"emojis":           true,
+	"presence":         true,
+	"messages":         true,
+	"thread":           true,
+	"unread_threads":   true,
+	"search":           true,
+	"search_v2":        true,
+	"config_get":       true,
+	"navigate":         true,
+	"draft_list":       true,
+	"draft_set":        true,
+	"draft_delete":     true,
+	"mark_read":        true,
+	"mark_thread_read": true,
+}
+
+func (d *Daemon) handleAgentRPC(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	if !agentAllowedMethods[method] {
+		return nil, fmt.Errorf("method %q is not permitted on the read/draft agent socket; use draft_set or enable full access explicitly", method)
+	}
+	return d.handleRPC(ctx, method, raw)
+}
+
+func resolveAllowedSyncDir(configured, requested, action string) (string, error) {
+	configured = strings.TrimSpace(configured)
+	if configured == "" {
+		return "", errors.New("cloud sync directory is not configured; run `slack-rex cloud setup --icloud|--gdrive|--dir <path>`")
+	}
+	cfgAbs, err := filepath.Abs(configured)
+	if err != nil {
+		return "", fmt.Errorf("resolve configured cloud sync dir: %w", err)
+	}
+	cfgAbs = filepath.Clean(cfgAbs)
+
+	req := strings.TrimSpace(requested)
+	if req == "" {
+		return cfgAbs, nil
+	}
+	reqAbs, err := filepath.Abs(req)
+	if err != nil {
+		return "", fmt.Errorf("resolve requested cloud sync dir: %w", err)
+	}
+	reqAbs = filepath.Clean(reqAbs)
+
+	if action != "pull" {
+		if reqAbs != cfgAbs {
+			return "", errors.New("cloud_sync push cannot override configured cloud_sync_dir via RPC")
+		}
+		return cfgAbs, nil
+	}
+	rel, err := filepath.Rel(cfgAbs, reqAbs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errors.New("cloud_sync pull path must be within configured cloud_sync_dir")
+	}
+	return reqAbs, nil
+}
+
 func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	switch method {
 	case "status":
@@ -936,12 +1018,9 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		d.mu.RLock()
 		defaultSyncDir := d.cfg.CloudSyncDir
 		d.mu.RUnlock()
-		syncDir := p.Dir
-		if syncDir == "" {
-			syncDir = defaultSyncDir
-		}
-		if syncDir == "" {
-			return nil, errors.New("cloud sync directory is not configured; run `slack-rex cloud setup --icloud|--gdrive|--dir <path>`")
+		syncDir, err := resolveAllowedSyncDir(defaultSyncDir, p.Dir, p.Action)
+		if err != nil {
+			return nil, err
 		}
 		snapPath := filepath.Join(syncDir, "cache-snapshot.db")
 		switch p.Action {
@@ -975,6 +1054,9 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		}
 		if nextCfg.CloudSyncIntervalM <= 0 {
 			nextCfg.CloudSyncIntervalM = 15
+		}
+		if err := config.Validate(nextCfg); err != nil {
+			return nil, err
 		}
 		d.mu.Lock()
 		// Preserve muted channels list if caller omitted it.
@@ -1360,11 +1442,7 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 		if err != nil {
 			return nil, err
 		}
-		name := filepath.Base(p.Filename)
-		if name == "" || name == "." || name == "/" {
-			name = fmt.Sprintf("slack-%d", time.Now().UnixNano())
-		}
-		dest := filepath.Join(d.paths.FilesDir, name)
+		dest := downloadCachePath(d.paths.FilesDir, p.URL, p.Filename)
 		if _, err := os.Stat(dest); err != nil {
 			if derr := rt.client.DownloadFile(ctx, p.URL, dest); derr != nil {
 				return nil, derr
@@ -1425,16 +1503,30 @@ func (d *Daemon) handleRPC(ctx context.Context, method string, raw json.RawMessa
 	}
 }
 
+func downloadCachePath(filesDir, rawURL, filename string) string {
+	name := filepath.Base(strings.TrimSpace(filename))
+	if name == "" || name == "." || name == ".." || name == "/" || strings.ContainsAny(name, `/\`) {
+		name = "file"
+	}
+	sum := sha256.Sum256([]byte(rawURL))
+	prefix := hex.EncodeToString(sum[:6])
+	return filepath.Join(filesDir, prefix+"-"+name)
+}
+
 func (d *Daemon) scheduleMarkRead(teamID, channelID, ts string, immediate bool) {
 	if immediate {
 		go d.flushMarkRead(teamID, channelID, ts)
 		return
 	}
-	key := teamID + "/" + channelID
-	delay := time.Duration(d.cfg.MarkReadDebounceS) * time.Second
-	if delay <= 0 {
-		delay = 3 * time.Second
+	d.mu.RLock()
+	debounceS := d.cfg.MarkReadDebounceS
+	d.mu.RUnlock()
+	if debounceS <= 0 {
+		go d.flushMarkRead(teamID, channelID, ts)
+		return
 	}
+	key := teamID + "/" + channelID
+	delay := time.Duration(debounceS) * time.Second
 	d.mu.Lock()
 	if existing, ok := d.markQueue[key]; ok {
 		existing.timer.Stop()

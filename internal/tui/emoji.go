@@ -29,33 +29,71 @@ var popularEmojiOrder = []string{
 
 var (
 	customAliasMu     sync.RWMutex
-	customAliases     = map[string]string{}
-	customEmojiURLs   = map[string]string{}
-	customEmojiGlyphs = map[string]string{}
+	activeEmojiTeam   string
+	customAliases     = map[string]string{} // "teamID/name" -> unicode glyph
+	customEmojiURLs   = map[string]string{} // "teamID/name" -> image URL
+	customEmojiGlyphs = map[string]string{} // "teamID/name" -> Kitty placeholder string
 )
 
-// SetCustomEmojiGlyph registers a rendered 2x1 Kitty Unicode Placeholder string
-// for a workspace custom emoji once its image has been downloaded and transmitted.
-func SetCustomEmojiGlyph(name, glyph string) {
+func emojiTeamKey(teamID, name string) string {
+	return teamID + "/" + strings.ToLower(name)
+}
+
+// SetActiveEmojiTeam sets the active workspace team ID used for unscoped custom emoji lookups.
+func SetActiveEmojiTeam(teamID string) {
 	customAliasMu.Lock()
-	customEmojiGlyphs[strings.ToLower(name)] = glyph
+	activeEmojiTeam = teamID
 	customAliasMu.Unlock()
 }
 
-// CustomEmojiURL returns the image URL for a workspace custom emoji, if any.
-func CustomEmojiURL(name string) string {
+// SetCustomEmojiGlyphForTeam registers a rendered 2x1 Kitty Unicode Placeholder string
+// scoped to a specific workspace team ID so custom emojis never collide across workspaces.
+func SetCustomEmojiGlyphForTeam(teamID, name, glyph string) {
+	customAliasMu.Lock()
+	customEmojiGlyphs[emojiTeamKey(teamID, name)] = glyph
+	customAliasMu.Unlock()
+}
+
+// SetCustomEmojiGlyph registers a rendered Kitty glyph for the currently active workspace.
+func SetCustomEmojiGlyph(name, glyph string) {
+	customAliasMu.Lock()
+	customEmojiGlyphs[emojiTeamKey(activeEmojiTeam, name)] = glyph
+	customAliasMu.Unlock()
+}
+
+// CustomEmojiURLForTeam returns the image URL for a workspace custom emoji scoped to teamID.
+func CustomEmojiURLForTeam(teamID, name string) string {
 	customAliasMu.RLock()
-	u := customEmojiURLs[strings.ToLower(name)]
+	u := customEmojiURLs[emojiTeamKey(teamID, name)]
+	if u == "" && teamID != "" {
+		u = customEmojiURLs[emojiTeamKey("", name)]
+	}
 	customAliasMu.RUnlock()
 	return u
 }
 
-// HasCustomEmojiGlyph reports whether a custom emoji already has a transmitted Kitty glyph.
-func HasCustomEmojiGlyph(name string) bool {
+// CustomEmojiURL returns the image URL for a custom emoji in the active workspace.
+func CustomEmojiURL(name string) string {
 	customAliasMu.RLock()
-	_, ok := customEmojiGlyphs[strings.ToLower(name)]
+	tid := activeEmojiTeam
+	customAliasMu.RUnlock()
+	return CustomEmojiURLForTeam(tid, name)
+}
+
+// HasCustomEmojiGlyphForTeam reports whether a workspace custom emoji already has a transmitted Kitty glyph.
+func HasCustomEmojiGlyphForTeam(teamID, name string) bool {
+	customAliasMu.RLock()
+	_, ok := customEmojiGlyphs[emojiTeamKey(teamID, name)]
 	customAliasMu.RUnlock()
 	return ok
+}
+
+// HasCustomEmojiGlyph reports whether a custom emoji in the active workspace has a transmitted Kitty glyph.
+func HasCustomEmojiGlyph(name string) bool {
+	customAliasMu.RLock()
+	tid := activeEmojiTeam
+	customAliasMu.RUnlock()
+	return HasCustomEmojiGlyphForTeam(tid, name)
 }
 
 // ExtractCustomEmojiNames returns all custom workspace emoji names referenced in a message
@@ -68,7 +106,7 @@ func ExtractCustomEmojiNames(msg store.Message) []string {
 		if low == "" || seen[low] {
 			return
 		}
-		if CustomEmojiURL(low) != "" {
+		if CustomEmojiURLForTeam(msg.TeamID, low) != "" {
 			seen[low] = true
 			out = append(out, low)
 		}
@@ -113,19 +151,26 @@ func ExtractCustomEmojiNames(msg store.Message) []string {
 	return out
 }
 
-// BuildEmojiCatalog registers workspace aliases and custom image URLs
+// BuildEmojiCatalog registers workspace aliases and custom image URLs scoped by TeamID
 // and returns a sorted, deduplicated visual catalog of standard + custom Slack emojis.
 func BuildEmojiCatalog(custom []store.CustomEmoji) []EmojiEntry {
 	aliasMap := make(map[string]string)
 	urlMap := make(map[string]string)
 	for _, ce := range custom {
-		low := strings.ToLower(ce.Name)
+		key := emojiTeamKey(ce.TeamID, ce.Name)
+		fallbackKey := emojiTeamKey("", ce.Name)
 		if ce.AliasFor != "" {
 			if g, ok := slackEmojis[strings.ToLower(ce.AliasFor)]; ok {
-				aliasMap[low] = g
+				aliasMap[key] = g
+				if _, exists := aliasMap[fallbackKey]; !exists {
+					aliasMap[fallbackKey] = g
+				}
 			}
 		} else if ce.URL != "" {
-			urlMap[low] = ce.URL
+			urlMap[key] = ce.URL
+			if _, exists := urlMap[fallbackKey]; !exists {
+				urlMap[fallbackKey] = ce.URL
+			}
 		}
 	}
 	customAliasMu.Lock()
@@ -233,8 +278,15 @@ func LookupEmoji(name string) string {
 		return u + tone
 	}
 	customAliasMu.RLock()
-	aliased, ok := customAliases[lower]
-	glyph, hasGlyph := customEmojiGlyphs[lower]
+	key := emojiTeamKey(activeEmojiTeam, lower)
+	aliased, ok := customAliases[key]
+	if !ok && activeEmojiTeam != "" {
+		aliased, ok = customAliases[emojiTeamKey("", lower)]
+	}
+	glyph, hasGlyph := customEmojiGlyphs[key]
+	if !hasGlyph && activeEmojiTeam != "" {
+		glyph, hasGlyph = customEmojiGlyphs[emojiTeamKey("", lower)]
+	}
 	customAliasMu.RUnlock()
 	if ok {
 		return aliased + tone
@@ -260,9 +312,16 @@ func ReplaceEmojis(text string) string {
 		u, ok := slackEmojis[lower]
 		if !ok {
 			customAliasMu.RLock()
-			u, ok = customAliases[lower]
+			key := emojiTeamKey(activeEmojiTeam, lower)
+			u, ok = customAliases[key]
+			if !ok && activeEmojiTeam != "" {
+				u, ok = customAliases[emojiTeamKey("", lower)]
+			}
 			if !ok {
-				u, ok = customEmojiGlyphs[lower]
+				u, ok = customEmojiGlyphs[key]
+				if !ok && activeEmojiTeam != "" {
+					u, ok = customEmojiGlyphs[emojiTeamKey("", lower)]
+				}
 			}
 			customAliasMu.RUnlock()
 		}

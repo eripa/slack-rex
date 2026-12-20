@@ -139,14 +139,14 @@ func (m *Model) settingsItems() []settingsItem {
 		mutedLabel = fmt.Sprintf("%d channels →", mutedCount)
 	}
 
-	embedLabel := "Auto (Ollama/OpenAI/Gemini)"
+	embedLabel := "Auto (local Ollama only)"
 	switch strings.ToLower(m.cfg.EmbedProvider) {
 	case "ollama":
 		embedLabel = "Ollama (local)"
 	case "openai":
-		embedLabel = "OpenAI API"
+		embedLabel = "OpenAI API (sends msgs)"
 	case "gemini":
-		embedLabel = "Gemini API"
+		embedLabel = "Gemini API (sends msgs)"
 	case "off":
 		embedLabel = "Off"
 	}
@@ -171,7 +171,7 @@ func (m *Model) settingsItems() []settingsItem {
 		{id: "copy_on_select", label: "Copy on mouse drag", value: onOff(m.cfg.CopyOnSelect), hint: "Drag text to copy via OSC 52 + clipboard"},
 		{id: "unreads_only", label: "Default sidebar view", value: sidebarMode, hint: "Applies now and on next launch"},
 		{id: "muted_channels", label: "Muted channels", value: mutedLabel, hint: "View and unmute hidden channels"},
-		{id: "embed_provider", label: "Semantic search", value: embedLabel, hint: "Embeddings backend for Hybrid & Semantic search"},
+		{id: "embed_provider", label: "Semantic search", value: embedLabel, hint: "Auto uses local Ollama only; OpenAI/Gemini send message text externally"},
 		{id: "agent_command", label: "Agent Handoff CLI (A)", value: agentLabel, hint: "Interactive agent split opened on press A (stages drafts back)"},
 		{id: "desktop_notify", label: "Desktop notifications", value: onOff(m.cfg.DesktopNotifications), hint: "Native macOS/Linux alerts for DMs, @mentions & threads"},
 		{id: "notify_dms", label: "Notify on DMs", value: onOff(m.cfg.NotifyDMs), hint: "Desktop & Rex alerts for direct messages"},
@@ -179,7 +179,7 @@ func (m *Model) settingsItems() []settingsItem {
 		{id: "notify_threads", label: "Notify on threads", value: onOff(m.cfg.NotifyThreads), hint: "Thread activity alerts"},
 		{id: "debounce", label: "Mark-read debounce", value: fmt.Sprintf("%ds", m.cfg.MarkReadDebounceS), hint: "Delay before syncing read cursors"},
 		{id: "auto_update", label: "Auto-update daemon", value: onOff(m.cfg.AutoUpdate), hint: "Auto-install new GitHub Releases every 6h"},
-		{id: "cloud_sync", label: "Cloud DB snapshot sync", value: cloudLabel, hint: "Safe WAL-free VACUUM INTO snapshots"},
+		{id: "cloud_sync", label: "Cloud DB snapshot sync", value: cloudLabel, hint: "Plaintext cache-snapshot.db (messages & drafts; no Keychain creds)"},
 		{id: "cloud_push", label: "Push cloud snapshot now", value: "Run →", hint: "Save compacted cache-snapshot.db now"},
 		{id: "check_update", label: "Check for updates now", value: "Run →", hint: "Check & install latest GitHub Release"},
 		{id: "service_action", label: "Background OS daemon", value: svcLabel, hint: "Enter to install or restart service"},

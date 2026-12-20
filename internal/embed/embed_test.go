@@ -94,10 +94,48 @@ func TestOllamaOpenAIAndGeminiProviders(t *testing.T) {
 		t.Fatalf("openai Embed: %v vecs=%v", err, ovecs)
 	}
 
-	gp := NewGemini("gm-test", "", "http://mock.gemini")
-	gp.client = hc
+	var gotGeminiQuery string
+	var gotGeminiHeader string
+	h2 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotGeminiQuery = r.URL.RawQuery
+		gotGeminiHeader = r.Header.Get("x-goog-api-key")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"embeddings": []map[string]any{
+				{"values": []float32{0.3, 0.4}},
+			},
+		})
+	})
+	gp := NewGemini("gm-test-secret", "", "http://mock.gemini")
+	gp.client = &http.Client{Transport: handlerRT{h: h2}}
 	gvecs, err := gp.Embed(context.Background(), []string{"hello"})
 	if err != nil || len(gvecs) != 1 || len(gvecs[0]) != 2 {
 		t.Fatalf("gemini Embed: %v vecs=%v", err, gvecs)
+	}
+	if strings.Contains(gotGeminiQuery, "gm-test-secret") || strings.Contains(gotGeminiQuery, "key=") {
+		t.Fatalf("Gemini API key must not be placed in URL query string: %q", gotGeminiQuery)
+	}
+	if gotGeminiHeader != "gm-test-secret" {
+		t.Fatalf("expected x-goog-api-key header, got %q", gotGeminiHeader)
+	}
+}
+
+func TestAutoModeDoesNotSendToCloudProvidersImplicitly(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-should-not-auto-enable")
+	t.Setenv("GEMINI_API_KEY", "gm-should-not-auto-enable")
+
+	// Simulate unreachable Ollama.
+	failRT := handlerRT{h: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	})}
+	p, reason := Resolve(context.Background(), Config{
+		Provider:   "auto",
+		BaseURL:    "http://mock.ollama",
+		HTTPClient: &http.Client{Transport: failRT},
+	})
+	if p != nil {
+		t.Fatalf("auto mode must not silently pick external provider %q from env vars", p.Name())
+	}
+	if reason == "" {
+		t.Fatalf("expected helpful reason when Ollama is unavailable in auto mode")
 	}
 }

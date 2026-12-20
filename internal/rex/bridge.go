@@ -62,6 +62,9 @@ func Open(target string) error {
 	if target == "" {
 		return nil
 	}
+	if strings.HasPrefix(target, "-") {
+		return fmt.Errorf("refusing to open target starting with '-': %s", target)
+	}
 	if _, err := exec.LookPath("rex"); err == nil && InRex() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -72,7 +75,7 @@ func Open(target string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", target)
+		cmd = exec.Command("open", "--", target)
 	default:
 		cmd = exec.Command("xdg-open", target)
 	}
@@ -202,7 +205,9 @@ func PopOutFloat(label, teamID, channelID, threadTS string) error {
 	}
 }
 
-func findRexBin() string {
+// FindBin locates the installed rex CLI binary in PATH or standard install locations.
+// Returns "" if not found.
+func FindBin() string {
 	if p, err := exec.LookPath("rex"); err == nil && p != "" {
 		return p
 	}
@@ -215,6 +220,13 @@ func findRexBin() string {
 		if info, err := os.Stat(c); err == nil && !info.IsDir() {
 			return c
 		}
+	}
+	return ""
+}
+
+func findRexBin() string {
+	if p := FindBin(); p != "" {
+		return p
 	}
 	return "rex"
 }

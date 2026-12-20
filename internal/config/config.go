@@ -1,11 +1,17 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -87,14 +93,15 @@ func DefaultConfig() Config {
 
 // Paths describes all runtime filesystem paths for slack-rex.
 type Paths struct {
-	DataDir     string
-	DBPath      string
-	SocketPath  string
-	PIDPath     string
-	ConfigPath  string
-	LogPath     string
-	FilesDir    string
-	FallbackKey string
+	DataDir         string
+	DBPath          string
+	SocketPath      string
+	AgentSocketPath string
+	PIDPath         string
+	ConfigPath      string
+	LogPath         string
+	FilesDir        string
+	FallbackKey     string
 }
 
 // ResolvePaths computes the runtime paths, honoring SLACK_REX_HOME when set.
@@ -112,56 +119,182 @@ func ResolvePaths() (Paths, error) {
 		base = filepath.Join(cfgDir, "slack-rex")
 	}
 	return Paths{
-		DataDir:     base,
-		DBPath:      filepath.Join(base, "cache.db"),
-		SocketPath:  filepath.Join(base, "daemon.sock"),
-		PIDPath:     filepath.Join(base, "daemon.pid"),
-		ConfigPath:  filepath.Join(base, "config.json"),
-		LogPath:     filepath.Join(base, "daemon.log"),
-		FilesDir:    filepath.Join(base, "files"),
-		FallbackKey: filepath.Join(base, "credentials.json"),
+		DataDir:         base,
+		DBPath:          filepath.Join(base, "cache.db"),
+		SocketPath:      filepath.Join(base, "daemon.sock"),
+		AgentSocketPath: filepath.Join(base, "agent.sock"),
+		PIDPath:         filepath.Join(base, "daemon.pid"),
+		ConfigPath:      filepath.Join(base, "config.json"),
+		LogPath:         filepath.Join(base, "daemon.log"),
+		FilesDir:        filepath.Join(base, "files"),
+		FallbackKey:     filepath.Join(base, "credentials.json"),
 	}, nil
 }
 
-// EnsureDirs creates the data and attachment cache directories with 0700 perms.
+// EnsureDirs creates the data and attachment cache directories and enforces 0700 perms
+// even when the directories already exist.
 func (p Paths) EnsureDirs() error {
 	if err := os.MkdirAll(p.DataDir, 0o700); err != nil {
 		return err
 	}
-	return os.MkdirAll(p.FilesDir, 0o700)
+	if err := os.Chmod(p.DataDir, 0o700); err != nil {
+		return fmt.Errorf("tighten data dir permissions: %w", err)
+	}
+	if err := os.MkdirAll(p.FilesDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(p.FilesDir, 0o700); err != nil {
+		return fmt.Errorf("tighten files dir permissions: %w", err)
+	}
+	return nil
 }
 
-// Load reads config.json, returning defaults if the file does not exist yet.
-func Load(path string) (Config, error) {
+// Validate checks configuration values for invalid enum options or unsafe control characters.
+func Validate(cfg Config) error {
+	switch strings.ToLower(strings.TrimSpace(cfg.EmbedProvider)) {
+	case "", "auto", "ollama", "openai", "gemini", "off":
+	default:
+		return fmt.Errorf("invalid embed_provider %q (expected auto, ollama, openai, gemini, or off)", cfg.EmbedProvider)
+	}
+	if cfg.MarkReadDebounceS < 0 {
+		return fmt.Errorf("mark_read_debounce_s must be >= 0 (got %d)", cfg.MarkReadDebounceS)
+	}
+	if cfg.CloudSyncIntervalM < 0 {
+		return fmt.Errorf("cloud_sync_interval_m must be >= 0 (got %d)", cfg.CloudSyncIntervalM)
+	}
+	for name, val := range map[string]string{
+		"agent_command":  cfg.AgentCommand,
+		"agent_work_dir": cfg.AgentWorkDir,
+		"cloud_sync_dir": cfg.CloudSyncDir,
+		"embed_model":    cfg.EmbedModel,
+	} {
+		for _, r := range val {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("invalid control character in %s", name)
+			}
+		}
+	}
+	return nil
+}
+
+func knownConfigFields() map[string]bool {
+	t := reflect.TypeOf(Config{})
+	known := make(map[string]bool, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		tag := t.Field(i).Tag.Get("json")
+		if tag == "" || tag == "-" {
+			continue
+		}
+		name := strings.Split(tag, ",")[0]
+		if name != "" {
+			known[name] = true
+		}
+	}
+	return known
+}
+
+// LoadWithWarnings reads config.json, returning any unknown or misspelled top-level field warnings.
+func LoadWithWarnings(path string) (Config, []string, error) {
 	cfg := DefaultConfig()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return cfg, nil
+			return cfg, nil, nil
 		}
-		return cfg, err
+		return cfg, nil, err
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return cfg, err
+
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawMap); err != nil {
+		return cfg, nil, err
 	}
-	if cfg.MarkReadDebounceS <= 0 {
-		cfg.MarkReadDebounceS = 3
+	known := knownConfigFields()
+	var warnings []string
+	for k := range rawMap {
+		if !known[k] {
+			warnings = append(warnings, fmt.Sprintf("unknown config.json field %q (ignored)", k))
+		}
 	}
-	return cfg, nil
+	sort.Strings(warnings)
+
+	// Decode strictly when all keys are known; otherwise unmarshal known fields while preserving warnings.
+	if len(warnings) == 0 {
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&cfg); err != nil {
+			return cfg, nil, err
+		}
+	} else {
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return cfg, warnings, err
+		}
+	}
+
+	// Preserve 0 as immediate mark-read; only treat negative values as unset/default.
+	if cfg.MarkReadDebounceS < 0 {
+		cfg.MarkReadDebounceS = DefaultConfig().MarkReadDebounceS
+	}
+	if err := Validate(cfg); err != nil {
+		return cfg, warnings, err
+	}
+	return cfg, warnings, nil
 }
 
-// Save atomically persists config.json with 0600 permissions.
+// Load reads config.json, returning defaults if the file does not exist yet.
+// Unknown or misspelled fields are logged as warnings.
+func Load(path string) (Config, error) {
+	cfg, warnings, err := LoadWithWarnings(path)
+	for _, w := range warnings {
+		log.Printf("config: warning: %s (%s)", w, path)
+	}
+	return cfg, err
+}
+
+// Save atomically persists config.json with 0600 permissions using an exclusive temp file.
 func Save(path string, cfg Config) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := Validate(cfg); err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

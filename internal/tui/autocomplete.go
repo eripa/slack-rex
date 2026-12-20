@@ -4,10 +4,11 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/kvkenyon/slack-rex/internal/store"
 )
 
 type acCandidate struct {
@@ -337,7 +338,11 @@ func (m *Model) acceptComposerAutocomplete() bool {
 		if m.composerWireMap == nil {
 			m.composerWireMap = make(map[string]string)
 		}
+		if m.composerWireCounts == nil {
+			m.composerWireCounts = make(map[string]int)
+		}
 		m.composerWireMap[chosen.insertText] = chosen.wireToken
+		m.composerWireCounts[chosen.insertText]++
 	}
 	m.composer.SetValue(nextVal)
 	m.composer.CursorEnd()
@@ -345,25 +350,79 @@ func (m *Model) acceptComposerAutocomplete() bool {
 	return true
 }
 
+func isWireTokenWordChar(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
+}
+
 // expandComposerWireTokens converts readable mentions/channels inserted via autocomplete
-// (e.g. "@Alice Johnson", "#engineering") into canonical Slack wire tokens ("<@U123>", "<#C123|engineering>").
+// (e.g. "@Alice Johnson", "#engineering") into canonical Slack wire tokens ("<@U123>", "<#C123|engineering>")
+// using single-pass boundary-aware matching bounded by the number of accepted insertions,
+// so accepting "@Al" never rewrites "@Albert" or later typed text.
 func (m *Model) expandComposerWireTokens(text string) string {
 	if len(m.composerWireMap) == 0 || text == "" {
 		return text
 	}
 	keys := make([]string, 0, len(m.composerWireMap))
 	for k := range m.composerWireMap {
-		keys = append(keys, k)
+		if k != "" {
+			keys = append(keys, k)
+		}
 	}
-	// Replace longest keys first so "@Al" never partially overwrites "@Alice Johnson".
+	// Try longest keys first so "@Alice Johnson" matches before "@Al".
 	sort.Slice(keys, func(i, j int) bool {
-		return len(keys[i]) > len(keys[j])
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
 	})
-	out := text
+
+	remaining := make(map[string]int, len(keys))
 	for _, k := range keys {
-		out = strings.ReplaceAll(out, k, m.composerWireMap[k])
+		if m.composerWireCounts != nil && m.composerWireCounts[k] > 0 {
+			remaining[k] = m.composerWireCounts[k]
+		} else {
+			remaining[k] = 1
+		}
 	}
-	return out
+
+	var out strings.Builder
+	out.Grow(len(text))
+	i := 0
+	for i < len(text) {
+		matched := false
+		// Check start boundary: either beginning of text or previous rune is not a word character.
+		startOK := i == 0
+		if !startOK {
+			prev, _ := utf8.DecodeLastRuneInString(text[:i])
+			startOK = !isWireTokenWordChar(prev)
+		}
+		if startOK {
+			for _, k := range keys {
+				if remaining[k] <= 0 || !strings.HasPrefix(text[i:], k) {
+					continue
+				}
+				end := i + len(k)
+				endOK := end == len(text)
+				if !endOK {
+					next, _ := utf8.DecodeRuneInString(text[end:])
+					endOK = !isWireTokenWordChar(next)
+				}
+				if endOK {
+					out.WriteString(m.composerWireMap[k])
+					remaining[k]--
+					i = end
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			r, sz := utf8.DecodeRuneInString(text[i:])
+			out.WriteRune(r)
+			i += sz
+		}
+	}
+	return out.String()
 }
 
 // renderAutocompletePopup renders the inline autocomplete dropdown cleanly above the composer.
@@ -387,8 +446,6 @@ func (m *Model) renderAutocompletePopup(w int) string {
 
 	title := "Mentions"
 	switch m.acTrigger {
-	case 'A':
-		title = "✦ AI Commands (runs in background)"
 	case '#':
 		title = "Channels"
 	case ':':
@@ -433,6 +490,3 @@ func (m *Model) renderAutocompletePopup(w int) string {
 		MaxWidth(w)
 	return box.Render(strings.Join(lines, "\n"))
 }
-
-// Keep store import referenced cleanly for future channel/user extensions.
-var _ = store.User{}

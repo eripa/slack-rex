@@ -445,9 +445,9 @@ func runDigest(paths config.Paths, args []string) {
 		return
 	}
 	for _, e := range entries {
-		fmt.Printf("## %s [%s, unread=%d, mentions=%d]\n", e.Inbox.ChannelName, e.Inbox.Priority, e.Inbox.UnreadCount, e.Inbox.MentionCount)
+		fmt.Printf("## %s [%s, unread=%d, mentions=%d]\n", rex.SanitizeTerminalText(e.Inbox.ChannelName), e.Inbox.Priority, e.Inbox.UnreadCount, e.Inbox.MentionCount)
 		for _, m := range e.Messages {
-			fmt.Printf("  [%s] %s: %s\n", m.TS, m.AuthorName, m.Text)
+			fmt.Printf("  [%s] %s: %s\n", m.TS, rex.SanitizeTerminalText(m.AuthorName), rex.SanitizeTerminalText(m.Text))
 		}
 		fmt.Println()
 	}
@@ -486,11 +486,11 @@ func runStatus(paths config.Paths, args []string) {
 	for _, w := range status.Workspaces {
 		state := "connected"
 		if w.AuthError != "" {
-			state = "AUTH ERROR: " + w.AuthError
+			state = "AUTH ERROR: " + rex.SanitizeTerminalText(w.AuthError)
 		} else if !w.Connected {
 			state = "connecting"
 		}
-		fmt.Printf("  %s (%s): %s\n", w.TeamName, w.TeamID, state)
+		fmt.Printf("  %s (%s): %s\n", rex.SanitizeTerminalText(w.TeamName), w.TeamID, state)
 	}
 }
 
@@ -527,7 +527,7 @@ func runInbox(paths config.Paths, args []string) {
 		} else if it.UnreadCount > 0 {
 			badge = fmt.Sprintf("[%d]", it.UnreadCount)
 		}
-		fmt.Printf("%-8s %-24s %s: %s\n", badge, it.ChannelName, it.Author, it.Preview)
+		fmt.Printf("%-8s %-24s %s: %s\n", badge, rex.SanitizeTerminalText(it.ChannelName), rex.SanitizeTerminalText(it.Author), rex.SanitizeTerminalText(it.Preview))
 	}
 }
 
@@ -550,7 +550,7 @@ func runChannels(paths config.Paths, args []string) {
 		return
 	}
 	for _, c := range chans {
-		fmt.Printf("%s\t%-28s\t%-8s\tunread=%d mentions=%d\n", c.ID, c.DisplayName, c.Kind, c.UnreadCount, c.MentionCount)
+		fmt.Printf("%s\t%-28s\t%-8s\tunread=%d mentions=%d\n", c.ID, rex.SanitizeTerminalText(c.DisplayName), c.Kind, c.UnreadCount, c.MentionCount)
 	}
 }
 
@@ -593,9 +593,9 @@ func runRead(paths config.Paths, args []string) {
 		printJSON(res)
 		return
 	}
-	fmt.Printf("=== %s (%s) ===\n", res.Channel.DisplayName, res.Channel.ID)
+	fmt.Printf("=== %s (%s) ===\n", rex.SanitizeTerminalText(res.Channel.DisplayName), res.Channel.ID)
 	for _, m := range res.Messages {
-		fmt.Printf("[%s] %s: %s\n", m.TS, m.AuthorName, m.Text)
+		fmt.Printf("[%s] %s: %s\n", m.TS, rex.SanitizeTerminalText(m.AuthorName), rex.SanitizeTerminalText(m.Text))
 	}
 }
 
@@ -734,7 +734,7 @@ func runSearch(paths config.Paths, args []string) {
 		return
 	}
 	for _, m := range msgs {
-		fmt.Printf("[%s %s] %s: %s\n", m.ChannelID, m.TS, m.AuthorName, m.Text)
+		fmt.Printf("[%s %s] %s: %s\n", m.ChannelID, m.TS, rex.SanitizeTerminalText(m.AuthorName), rex.SanitizeTerminalText(m.Text))
 	}
 }
 
@@ -829,7 +829,7 @@ func runDrafts(paths config.Paths, args []string) {
 		return
 	}
 	for _, d := range drafts {
-		fmt.Printf("[%s] %s (thread=%s): %s\n", d.Source, d.ChannelID, d.ThreadTS, d.Text)
+		fmt.Printf("[%s] %s (thread=%s): %s\n", rex.SanitizeTerminalText(d.Source), d.ChannelID, d.ThreadTS, rex.SanitizeTerminalText(d.Text))
 	}
 }
 
@@ -1212,10 +1212,12 @@ func runCloud(paths config.Paths, args []string) {
 		}
 		fmt.Printf("Configured safe SQLite snapshot sync -> %s (every %dm)\n", dir, cfg.CloudSyncIntervalM)
 		fmt.Println("Note: credentials stay in macOS Keychain and are never written to cloud storage.")
-		// Perform an initial snapshot right away.
+		fmt.Println("Warning: cache-snapshot.db stores cached Slack messages, DMs, and drafts in plaintext in your chosen cloud folder.")
+		// Sync config to running daemon and perform an initial snapshot right away.
 		cl := rpc.NewClient(paths.SocketPath)
+		_ = cl.Call(context.Background(), "config_set", cfg, nil)
 		var res map[string]any
-		if err := cl.Call(context.Background(), "cloud_sync", map[string]string{"action": "push", "dir": dir}, &res); err == nil {
+		if err := cl.Call(context.Background(), "cloud_sync", map[string]string{"action": "push"}, &res); err == nil {
 			fmt.Printf("Saved initial snapshot: %v\n", res["path"])
 		}
 		if info, serr := service.Status(); serr == nil && info.Installed {
@@ -1274,28 +1276,26 @@ func runCloud(paths config.Paths, args []string) {
 
 func runMCP(paths config.Paths, args []string) {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	allowSend := fs.Bool("allow-send", false, "Expose slack_send tool (disabled by default so agents stage drafts)")
+	allowSend := fs.Bool("allow-send", false, "Expose slack_send/slack_react tools (disabled by default; connects to read/draft agent.sock)")
 	_ = fs.Parse(args)
 
 	// Ensure the local daemon is running (silently, never writing to stdout which carries MCP JSON-RPC).
-	if err := ensureDaemonQuiet(paths); err != nil {
-		fmt.Fprintf(os.Stderr, "slack-rex mcp: warning starting daemon: %v\n", err)
-	}
+	ensureDaemonRunning(paths)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	cl := rpc.NewClient(paths.SocketPath)
+	// Enforce draft-by-default in the daemon itself: use the restricted agent.sock unless --allow-send is set.
+	sockPath := paths.AgentSocketPath
+	if *allowSend || sockPath == "" {
+		sockPath = paths.SocketPath
+	}
+	cl := rpc.NewClient(sockPath)
 	srv := mcp.NewServer(cl, mcp.Options{AllowSend: *allowSend})
 	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "slack-rex mcp: %v\n", err)
 		os.Exit(1)
 	}
-}
-
-func ensureDaemonQuiet(paths config.Paths) error {
-	ensureDaemonRunning(paths)
-	return nil
 }
 
 func runJump(paths config.Paths, args []string) {
@@ -1356,7 +1356,7 @@ func focusSlackHostApp() {
 		return
 	}
 	// If Rex is installed/running, switch its macOS app client directly to the Slack session.
-	if rexBin := findRexBinary(); rexBin != "" {
+	if rexBin := rex.FindBin(); rexBin != "" {
 		if sessionID := findSlackRexSessionID(rexBin); sessionID != "" {
 			if clientID := findRexAppClientID(rexBin); clientID != "" {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1440,24 +1440,6 @@ func findRexAppClientID(rexBin string) string {
 		}
 	}
 	return fallback
-}
-
-func findRexBinary() string {
-	if p, err := exec.LookPath("rex"); err == nil && p != "" {
-		return p
-	}
-	home, _ := os.UserHomeDir()
-	candidates := []string{
-		filepath.Join(home, "Library", "Application Support", "com.superlogical.rex", "RexServer", "Versions", "Current", "Rex Server.app", "Contents", "MacOS", "rex"),
-		"/opt/homebrew/bin/rex",
-		"/usr/local/bin/rex",
-	}
-	for _, c := range candidates {
-		if info, err := os.Stat(c); err == nil && !info.IsDir() {
-			return c
-		}
-	}
-	return ""
 }
 
 func runZen(paths config.Paths, args []string) {
@@ -1551,6 +1533,6 @@ func runTriage(paths config.Paths, args []string) {
 	}
 	for _, it := range items {
 		reasons := strings.Join(it.Reasons, ", ")
-		fmt.Printf("[%s %-12s %3d] %-24s (%s)  %s\n", it.Tier, it.TierLabel, it.Score, it.ChannelName, reasons, it.Preview)
+		fmt.Printf("[%s %-12s %3d] %-24s (%s)  %s\n", it.Tier, it.TierLabel, it.Score, rex.SanitizeTerminalText(it.ChannelName), rex.SanitizeTerminalText(reasons), rex.SanitizeTerminalText(it.Preview))
 	}
 }

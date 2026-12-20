@@ -5,10 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"sync"
 )
 
@@ -67,18 +65,12 @@ func (s *Server) removeSub(ch chan Event) {
 	s.subMu.Unlock()
 }
 
-// Serve binds the Unix socket and accepts connections until ctx is cancelled.
+// Serve binds the Unix socket with restricted permissions and accepts connections until ctx is cancelled.
 func (s *Server) Serve(ctx context.Context) error {
-	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0o700); err != nil {
+	ln, err := listenUnixRestricted(s.socketPath)
+	if err != nil {
 		return err
 	}
-	_ = os.Remove(s.socketPath)
-
-	ln, err := net.Listen("unix", s.socketPath)
-	if err != nil {
-		return fmt.Errorf("listen unix %s: %w", s.socketPath, err)
-	}
-	_ = os.Chmod(s.socketPath, 0o600)
 	s.ln = ln
 
 	go func() {
@@ -93,6 +85,10 @@ func (s *Server) Serve(ctx context.Context) error {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
+			continue
+		}
+		if err := verifyPeerUID(conn); err != nil {
+			_ = conn.Close()
 			continue
 		}
 		go s.handleConn(ctx, conn)

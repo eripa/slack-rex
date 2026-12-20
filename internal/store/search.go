@@ -136,7 +136,36 @@ func (s *Store) messageMatchesFilter(m Message, f SearchFilter) bool {
 	return true
 }
 
+// matchingChannelIDs resolves channel IDs matching an `in:<chan>` filter.
+func (s *Store) matchingChannelIDs(teamID, want string) ([]string, map[string]string) {
+	chans, _ := s.ListChannels(teamID)
+	nameByKey := make(map[string]string, len(chans))
+	for _, c := range chans {
+		if c.DisplayName != "" {
+			nameByKey[c.TeamID+"/"+c.ID] = c.DisplayName
+		}
+	}
+	if want == "" {
+		return nil, nameByKey
+	}
+	wantLow := strings.ToLower(want)
+	var ids []string
+	seen := make(map[string]bool)
+	for _, c := range chans {
+		chName := strings.ToLower(strings.TrimLeft(c.DisplayName, "#@"))
+		chID := strings.ToLower(c.ID)
+		if chID == wantLow || strings.Contains(chName, wantLow) {
+			if !seen[c.ID] {
+				seen[c.ID] = true
+				ids = append(ids, c.ID)
+			}
+		}
+	}
+	return ids, nameByKey
+}
+
 // SearchLocal runs smart tokenized FTS5 prefix search (with BM25 ranking + inline in:/from:/has:/is: filters).
+// Structured filters are pushed down into SQL before LIMIT so filtered queries never miss deeper matches.
 func (s *Store) SearchLocal(teamID, rawQuery string, limit int) ([]Message, error) {
 	if limit <= 0 {
 		limit = 30
@@ -148,12 +177,12 @@ func (s *Store) SearchLocal(teamID, rawQuery string, limit int) ([]Message, erro
 		return nil, nil
 	}
 
-	// Fetch extra candidates when structured filters are present so post-filtering still fills `limit`.
-	fetchLimit := limit
-	if hasStructured {
-		fetchLimit = limit * 6
-		if fetchLimit < 150 {
-			fetchLimit = 150
+	var matchedChanIDs []string
+	var chanNameByKey map[string]string
+	if filter.InChannel != "" {
+		matchedChanIDs, chanNameByKey = s.matchingChannelIDs(teamID, filter.InChannel)
+		if len(matchedChanIDs) == 0 {
+			return nil, nil
 		}
 	}
 
@@ -171,12 +200,6 @@ func (s *Store) SearchLocal(teamID, rawQuery string, limit int) ([]Message, erro
 			WHERE messages_fts MATCH ?
 		`
 		args = append(args, ftsQuery)
-		if teamID != "" {
-			sqlStr += ` AND m.team_id = ?`
-			args = append(args, teamID)
-		}
-		sqlStr += ` ORDER BY bm25(messages_fts), m.ts DESC LIMIT ?`
-		args = append(args, fetchLimit)
 	} else {
 		// Filter-only query (e.g. `from:@tyler` or `in:#eng has:file`).
 		sqlStr = `
@@ -188,13 +211,42 @@ func (s *Store) SearchLocal(teamID, rawQuery string, limit int) ([]Message, erro
 			LEFT JOIN users u ON u.team_id = m.team_id AND u.id = m.user_id
 			WHERE 1=1
 		`
-		if teamID != "" {
-			sqlStr += ` AND m.team_id = ?`
-			args = append(args, teamID)
-		}
-		sqlStr += ` ORDER BY m.ts DESC LIMIT ?`
-		args = append(args, fetchLimit)
 	}
+
+	if teamID != "" {
+		sqlStr += ` AND m.team_id = ?`
+		args = append(args, teamID)
+	}
+	if len(matchedChanIDs) > 0 {
+		placeholders := make([]string, len(matchedChanIDs))
+		for i, cid := range matchedChanIDs {
+			placeholders[i] = "?"
+			args = append(args, cid)
+		}
+		sqlStr += ` AND m.channel_id IN (` + strings.Join(placeholders, ",") + `)`
+	}
+	if filter.FromUser != "" {
+		wantLow := strings.ToLower(filter.FromUser)
+		likePat := "%" + wantLow + "%"
+		sqlStr += ` AND (LOWER(m.user_id) = ? OR LOWER(COALESCE(u.display_name, '')) LIKE ? OR LOWER(COALESCE(u.real_name, '')) LIKE ? OR LOWER(COALESCE(u.name, '')) LIKE ? OR LOWER(m.username) LIKE ?)`
+		args = append(args, wantLow, likePat, likePat, likePat, likePat)
+	}
+	if filter.OnlyFiles {
+		sqlStr += ` AND m.files_json != '' AND m.files_json != '[]' AND m.files_json != 'null'`
+	}
+	if filter.OnlyLinks {
+		sqlStr += ` AND (m.text LIKE '%http://%' OR m.text LIKE '%https://%')`
+	}
+	if filter.IsThread {
+		sqlStr += ` AND (m.thread_ts != '' OR m.reply_count > 0)`
+	}
+
+	if ftsQuery != "" {
+		sqlStr += ` ORDER BY bm25(messages_fts), m.ts DESC LIMIT ?`
+	} else {
+		sqlStr += ` ORDER BY m.ts DESC LIMIT ?`
+	}
+	args = append(args, limit)
 
 	rows, err := s.db.Query(sqlStr, args...)
 	if err != nil {
@@ -205,7 +257,15 @@ func (s *Store) SearchLocal(teamID, rawQuery string, limit int) ([]Message, erro
 	if err != nil {
 		return nil, err
 	}
-	s.HydrateChannelNames(teamID, msgs)
+	if chanNameByKey != nil {
+		for i := range msgs {
+			if name, ok := chanNameByKey[msgs[i].TeamID+"/"+msgs[i].ChannelID]; ok {
+				msgs[i].ChannelName = name
+			}
+		}
+	} else {
+		s.HydrateChannelNames(teamID, msgs)
+	}
 
 	out := make([]Message, 0, len(msgs))
 	for _, m := range msgs {
@@ -324,6 +384,20 @@ func (s *Store) SearchSemantic(teamID string, queryVec []float32, model, rawQuer
 	filter := ParseSearchQuery(rawQuery)
 	hasStructured := filter.InChannel != "" || filter.FromUser != "" || filter.OnlyFiles || filter.OnlyLinks || filter.IsThread
 
+	// Pre-resolve channel names and optional in:#channel allowlist BEFORE opening the
+	// embeddings cursor (SQLite uses a single pooled connection, so nested queries deadlock).
+	matchedChanIDs, chanNameByKey := s.matchingChannelIDs(teamID, filter.InChannel)
+	var allowedChans map[string]bool
+	if filter.InChannel != "" {
+		if len(matchedChanIDs) == 0 {
+			return nil, nil
+		}
+		allowedChans = make(map[string]bool, len(matchedChanIDs))
+		for _, cid := range matchedChanIDs {
+			allowedChans[cid] = true
+		}
+	}
+
 	sqlStr := `
 		SELECT team_id, channel_id, ts, vector
 		FROM message_embeddings
@@ -353,6 +427,9 @@ func (s *Store) SearchSemantic(teamID string, queryVec []float32, model, rawQuer
 			_ = rows.Close()
 			return nil, err
 		}
+		if allowedChans != nil && !allowedChans[cid] {
+			continue
+		}
 		vec := embed.DecodeVector(blob)
 		sim := embed.CosineSimilarity(queryVec, vec)
 		if sim > 0.15 {
@@ -371,22 +448,7 @@ func (s *Store) SearchSemantic(teamID string, queryVec []float32, model, rawQuer
 		return scored[i].ts > scored[j].ts
 	})
 
-	candLimit := limit
-	if hasStructured {
-		candLimit = limit * 5
-	}
-	if candLimit > len(scored) {
-		candLimit = len(scored)
-	}
-	scored = scored[:candLimit]
-
-	// Hydrate top candidate messages.
-	chans, _ := s.ListChannels(teamID)
-	chanNameByKey := make(map[string]string, len(chans))
-	for _, c := range chans {
-		chanNameByKey[c.TeamID+"/"+c.ID] = c.DisplayName
-	}
-
+	// Iterate through ranked candidates without prematurely truncating before structured filters run.
 	var out []Message
 	for _, sk := range scored {
 		r, err := s.db.Query(`
