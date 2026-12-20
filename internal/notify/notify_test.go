@@ -50,6 +50,32 @@ func TestNotifierCooldownAndSanitization(t *testing.T) {
 	}
 }
 
+func TestCleanTextPreservesWordBoundariesAndStripsControls(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"bare_cr", "hello\rworld", "hello world"},
+		{"multi_cr", "one\rtwo\rthree", "one two three"},
+		{"crlf", "a\r\nb", "a b"},
+	}
+	for _, tc := range cases {
+		if got := cleanText(tc.in, 100); got != tc.want {
+			t.Fatalf("cleanText(%q, 100) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	injected := cleanText("hi\x1b]52;c;WA==\x07there", 100)
+	if strings.Contains(injected, "\x1b") || strings.Contains(injected, "\x07") {
+		t.Fatalf("cleanText left terminal controls: %q", injected)
+	}
+	if !strings.Contains(injected, "hi") || !strings.Contains(injected, "there") {
+		t.Fatalf("cleanText dropped visible text: %q", injected)
+	}
+}
+
 func TestBuildTerminalNotifierArgs(t *testing.T) {
 	args := buildTerminalNotifierArgs(
 		"T1/C1",

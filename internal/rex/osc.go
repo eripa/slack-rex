@@ -6,49 +6,24 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/store"
-)
-
-var (
-	reANSIOSC = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?`)
-	reANSICSI = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	reANSIDCS = regexp.MustCompile(`\x1b[P_^X][^\x1b]*(?:\x1b\\)?`)
-	reANSIEsc = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+	"github.com/kvkenyon/slack-rex/internal/termtext"
 )
 
 // SanitizeTerminalText strips terminal escape sequences (OSC, CSI, DCS, etc.) and
 // C0/C1/DEL control characters (preserving '\n' and '\t') from untrusted strings
 // before rendering to a terminal or CLI output.
 func SanitizeTerminalText(s string) string {
-	if s == "" {
-		return ""
-	}
-	s = reANSIOSC.ReplaceAllString(s, "")
-	s = reANSICSI.ReplaceAllString(s, "")
-	s = reANSIDCS.ReplaceAllString(s, "")
-	s = reANSIEsc.ReplaceAllString(s, "")
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r == '\n' || r == '\t' {
-			b.WriteRune(r)
-			continue
-		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
+	return termtext.Sanitize(s)
 }
 
 // isSafeHyperlinkURL checks that rawURL uses an allowed scheme (http, https, mailto)
@@ -57,20 +32,39 @@ func isSafeHyperlinkURL(rawURL string) bool {
 	if rawURL == "" {
 		return false
 	}
-	for _, r := range rawURL {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+	for i := 0; i < len(rawURL); {
+		r, size := utf8.DecodeRuneInString(rawURL[i:])
+		if r == utf8.RuneError && size == 1 {
+			c := rawURL[i]
+			if c < 0x20 || (c >= 0x7F && c <= 0x9F) {
+				return false
+			}
+			i++
+			continue
+		}
+		if r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) {
 			return false
 		}
+		i += size
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
+	colon := strings.IndexByte(rawURL, ':')
+	if colon <= 0 {
 		return false
 	}
-	switch strings.ToLower(u.Scheme) {
+	scheme := strings.ToLower(rawURL[:colon])
+	rest := rawURL[colon+1:]
+	switch scheme {
 	case "http", "https":
-		return u.Host != ""
+		if !strings.HasPrefix(rest, "//") {
+			return false
+		}
+		authority := rest[2:]
+		if i := strings.IndexAny(authority, "/?#"); i >= 0 {
+			authority = authority[:i]
+		}
+		return authority != ""
 	case "mailto":
-		return u.Opaque != "" || u.Path != ""
+		return rest != ""
 	default:
 		return false
 	}

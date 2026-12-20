@@ -284,9 +284,9 @@ func TestSidebarTriageModelAndModalSanitizeUntrustedText(t *testing.T) {
 	m.errLine = "bad\x1b]52;c;WA==\x07"
 	assertNoForbidden(t, m.footerText(), "\x1b]52", "\x07")
 	m.errLine = ""
-	m.statusLine = "status\x1b]0;x\x07"
+	_ = m.setStatus("status\x1b]0;x\x07")
 	assertNoForbidden(t, m.footerText(), "\x1b]0;", "\x07")
-	m.statusLine = ""
+	_ = m.setStatus("")
 	m.typingNotice = "Alice\x1b]52;c;WA==\x07 is typing…"
 	m.typingChanID = "C1"
 	assertNoForbidden(t, m.footerText(), "\x1b]52", "\x07")
@@ -312,8 +312,9 @@ func TestSidebarTriageModelAndModalSanitizeUntrustedText(t *testing.T) {
 	assertNoForbidden(t, l1+l2, "\x1b]52", "\x07", "\x1b[2J", "\x1b]0;")
 	assertNoForbidden(t, m.triageFooterText(), "\x1b]52", "\x07")
 	m.triageFooterText()
-	m.statusLine = "triage\x1b]52;c;WA==\x07"
+	_ = m.setStatus("triage\x1b]52;c;WA==\x07")
 	assertNoForbidden(t, m.triageFooterText(), "\x1b]52", "\x07")
+	_ = m.setStatus("")
 	_ = m.renderTriageComposer(100, m.triageItems[0])
 	assertNoForbidden(t, m.composer.Placeholder, "\x1b]52", "\x07", "\x1b]2J")
 

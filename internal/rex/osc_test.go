@@ -107,6 +107,8 @@ func TestHyperlinkRejectsUnsafeTargets(t *testing.T) {
 	label := "click"
 	allowed := []string{
 		"https://example.com/pr/42",
+		"https://example.com/100%",
+		"https://example.com/%zz",
 		"http://example.com/path?a=1",
 		"mailto:alice@example.com",
 	}
@@ -127,6 +129,7 @@ func TestHyperlinkRejectsUnsafeTargets(t *testing.T) {
 		"//example.com/path",
 		"https://example.com/\x1b]52;c;WA==\x07",
 		"https://example.com/\u009b2J",
+		"https://",
 		"mailto:alice@example.com\x7f",
 		"https:///path-without-host",
 		"mailto:",

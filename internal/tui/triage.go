@@ -891,7 +891,7 @@ func (m *Model) triageFooterText() string {
 		return m.styles.errorText.Render("ERR: " + sanitizeTerminalText(m.errLine))
 	}
 	if m.statusLine != "" {
-		return sanitizeTerminalText(m.statusLine)
+		return m.statusLine
 	}
 	k := m.styles.statusKey.Render
 	return fmt.Sprintf("%s done · %s reply · %s👍 %s👀 %s✅ ack · %s agent · %s mute · %s sweep bots · %s open · %s zen · %s exit",

@@ -150,13 +150,14 @@ type (
 		err              error
 	}
 	actionResultMsg struct {
-		status        string
-		err           error
-		reload        bool
-		reInbox       bool
-		restoreText   string
-		restoreEditTS string
-		restoreFiles  []string
+		status         string
+		statusRendered bool
+		err            error
+		reload         bool
+		reInbox        bool
+		restoreText    string
+		restoreEditTS  string
+		restoreFiles   []string
 	}
 	daemonEventMsg struct {
 		ev rpc.Event
@@ -645,9 +646,13 @@ func (m *Model) loadPresenceCmd(team string) tea.Cmd {
 }
 
 func (m *Model) setStatus(text string) tea.Cmd {
-	m.statusLine = sanitizeTerminalText(text)
+	return m.setStatusRendered(sanitizeTerminalText(text))
+}
+
+func (m *Model) setStatusRendered(rendered string) tea.Cmd {
+	m.statusLine = rendered
 	m.statusSeq++
-	if text == "" {
+	if rendered == "" {
 		return nil
 	}
 	seq := m.statusSeq
@@ -1408,7 +1413,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errLine = ""
 		var cmds []tea.Cmd
 		if msg.status != "" {
-			cmds = append(cmds, m.setStatus(msg.status))
+			if msg.statusRendered {
+				cmds = append(cmds, m.setStatusRendered(msg.status))
+			} else {
+				cmds = append(cmds, m.setStatus(msg.status))
+			}
 		}
 		if msg.reInbox {
 			cmds = append(cmds, m.loadBootstrapCmd(m.activeTeam))
@@ -2034,7 +2043,7 @@ func (m *Model) confirmEmojiSelection() (tea.Model, tea.Cmd) {
 			ts := sel.TS
 			return m, func() tea.Msg {
 				err := m.client.Call(m.ctx, "react", rpc.ReactParams{TeamID: ch.TeamID, Channel: ch.ID, TS: ts, Emoji: emojiName}, nil)
-				return actionResultMsg{status: "Reacted " + LookupEmoji(sanitizeTerminalText(emojiName)), err: err, reload: true}
+				return actionResultMsg{status: "Reacted " + LookupEmoji(sanitizeTerminalText(emojiName)), statusRendered: true, err: err, reload: true}
 			}
 		}
 	}
@@ -2528,7 +2537,7 @@ func (m *Model) handleMessageNavKey(key string) (tea.Model, tea.Cmd) {
 			m.editingTS = sel.TS
 			m.composer.SetValue(sel.Text)
 			m.setFocus(focusComposer)
-			m.statusLine = "Editing message " + sel.TS + " (Enter saves, Esc cancels)"
+			m.statusLine = "Editing message " + sanitizeTerminalText(sel.TS) + " (Enter saves, Esc cancels)"
 		}
 	case "d":
 		if m.selectedMessage() != nil {
@@ -2919,7 +2928,7 @@ func (m *Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.errLine = err.Error()
 			} else {
 				m.errLine = ""
-				m.statusLine = "Opened " + m.previewName + " (" + m.previewPath + ")"
+				m.statusLine = "Opened " + sanitizeTerminalText(m.previewName) + " (" + sanitizeTerminalText(m.previewPath) + ")"
 			}
 			m.modal = modalNone
 			return m, nil
@@ -3224,7 +3233,7 @@ func (m *Model) footerText() string {
 		return sanitizeTerminalText(m.typingNotice)
 	}
 	if m.statusLine != "" {
-		return sanitizeTerminalText(m.statusLine)
+		return m.statusLine
 	}
 	k := m.styles.statusKey.Render
 	modeLabel := "all"

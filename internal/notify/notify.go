@@ -269,8 +269,8 @@ func isBareShellSafe(s string) bool {
 }
 
 func cleanText(s string, maxRunes int) string {
-	s = termtext.Sanitize(s)
 	s = strings.Join(strings.Fields(s), " ")
+	s = termtext.Sanitize(s)
 	if maxRunes <= 0 {
 		return s
 	}
