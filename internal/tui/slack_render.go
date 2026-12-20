@@ -426,7 +426,7 @@ func renderRichTextBlock(elements []json.RawMessage, users map[string]store.User
 					codeBuf.WriteString(sanitizeTerminalText(sp.Text))
 				}
 			}
-			code := rex.SanitizeTerminalText(strings.Trim(codeBuf.String(), "\n"))
+			code := sanitizeTerminalText(strings.Trim(codeBuf.String(), "\n"))
 			if code != "" {
 				codeW := width - 3
 				if codeW < 12 {
@@ -517,21 +517,23 @@ func renderRichTextSpans(elements []json.RawMessage, users map[string]store.User
 			if el.SkinTone >= 2 && el.SkinTone <= 6 {
 				name += fmt.Sprintf("::skin-tone-%d", el.SkinTone)
 			}
-			b.WriteString(rex.SanitizeTerminalText(LookupEmoji(name)))
+			// LookupEmoji returns trusted Kitty placeholder glyphs that contain
+			// terminal escape sequences; do not sanitize its result.
+			b.WriteString(LookupEmoji(name))
 
 		case "user":
 			name := sanitizeTerminalText(el.UserID)
 			if u, ok := users[el.UserID]; ok {
 				name = sanitizeTerminalText(u.BestName())
 			}
-			b.WriteString(styles.mentionText.Render("@" + rex.SanitizeTerminalText(name)))
+			b.WriteString(styles.mentionText.Render("@" + name))
 
 		case "usergroup":
 			label := sanitizeTerminalText(el.UsergroupID)
 			if label == "" {
 				label = "group"
 			}
-			b.WriteString(styles.mentionText.Render("@" + rex.SanitizeTerminalText(label)))
+			b.WriteString(styles.mentionText.Render("@" + label))
 
 		case "channel":
 			name := sanitizeTerminalText(el.ChanID)
@@ -542,12 +544,7 @@ func renderRichTextSpans(elements []json.RawMessage, users map[string]store.User
 					name = sanitizeTerminalText(strings.TrimPrefix(c.DisplayName, "#"))
 				}
 			}
-			b.WriteString(styles.channelText.Render("#" + rex.SanitizeTerminalText(name)))
-
-		case "broadcast":
-			b.WriteString(styles.mentionText.Render("@" + sanitizeTerminalText(el.Range)))
-
-		case "date":
+			b.WriteString(styles.channelText.Render("#" + name))
 			if el.Fallback != "" {
 				b.WriteString(sanitizeTerminalText(el.Fallback))
 			}

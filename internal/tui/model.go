@@ -2676,11 +2676,11 @@ func (m *Model) openSelectedMediaCmd(msg store.Message) tea.Cmd {
 				}
 				if !safeToOpen {
 					return actionResultMsg{
-						status: "Downloaded " + rex.SanitizeTerminalText(f.Name) + " to " + res.Path + " (refused auto-open for non-previewable file type)",
+						status: "Downloaded " + sanitizeTerminalText(f.Name) + " to " + sanitizeTerminalText(res.Path) + " (refused auto-open for non-previewable file type)",
 					}
 				}
 				err := rex.Open(res.Path)
-				return actionResultMsg{status: "Opened " + rex.SanitizeTerminalText(f.Name) + " (" + res.Path + ")", err: err}
+				return actionResultMsg{status: "Opened " + sanitizeTerminalText(f.Name) + " (" + sanitizeTerminalText(res.Path) + ")", err: err}
 			}
 		}
 	}
