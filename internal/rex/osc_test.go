@@ -101,3 +101,39 @@ func TestTerminalDetectionAndKittyPlaceholders(t *testing.T) {
 		t.Fatalf("SLACK_REX_KITTY_EMOJIS=0 must disable Kitty placeholders")
 	}
 }
+
+func TestHyperlinkRejectsUnsafeTargets(t *testing.T) {
+	t.Parallel()
+	label := "click"
+	allowed := []string{
+		"https://example.com/pr/42",
+		"http://example.com/path?a=1",
+		"mailto:alice@example.com",
+	}
+	for _, u := range allowed {
+		got := Hyperlink(u, label)
+		want := "\x1b]8;;" + u + "\x1b\\" + label + "\x1b]8;;\x1b\\"
+		if got != want {
+			t.Fatalf("Hyperlink(%q) = %q, want %q", u, got, want)
+		}
+	}
+
+	rejected := []string{
+		"",
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"data:text/html,<script>alert(1)</script>",
+		"relative/path",
+		"//example.com/path",
+		"https://example.com/\x1b]52;c;WA==\x07",
+		"https://example.com/\u009b2J",
+		"mailto:alice@example.com\x7f",
+		"https:///path-without-host",
+		"mailto:",
+	}
+	for _, u := range rejected {
+		if got := Hyperlink(u, label); got != label {
+			t.Fatalf("Hyperlink(%q) must reject unsafe target and return label, got %q", u, got)
+		}
+	}
+}

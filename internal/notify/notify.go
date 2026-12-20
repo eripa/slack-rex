@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kvkenyon/slack-rex/internal/termtext"
 )
 
 // Alert describes a desktop notification with optional click-to-jump command arguments.
@@ -267,6 +269,7 @@ func isBareShellSafe(s string) bool {
 }
 
 func cleanText(s string, maxRunes int) string {
+	s = termtext.Sanitize(s)
 	s = strings.Join(strings.Fields(s), " ")
 	if maxRunes <= 0 {
 		return s

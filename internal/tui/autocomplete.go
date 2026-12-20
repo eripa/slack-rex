@@ -467,11 +467,11 @@ func (m *Model) renderAutocompletePopup(w int) string {
 		if avail < 6 {
 			avail = 6
 		}
-		labelText := ansi.Truncate(it.label, avail, "…")
+		labelText := ansi.Truncate(sanitizeTerminalText(it.label), avail, "…")
 		metaPart := ""
 		rem := avail - lipgloss.Width(labelText) - 2
 		if it.meta != "" && rem >= 6 {
-			metaPart = "  " + ansi.Truncate(it.meta, rem, "…")
+			metaPart = "  " + ansi.Truncate(sanitizeTerminalText(it.meta), rem, "…")
 		}
 		if i == m.acIdx {
 			row := "▸ " + it.icon + labelText + metaPart

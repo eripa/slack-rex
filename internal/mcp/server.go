@@ -10,6 +10,7 @@ import (
 
 	"github.com/kvkenyon/slack-rex/internal/rpc"
 	"github.com/kvkenyon/slack-rex/internal/store"
+	"github.com/kvkenyon/slack-rex/internal/termtext"
 	"github.com/kvkenyon/slack-rex/internal/version"
 )
 
@@ -87,7 +88,7 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 			_ = enc.Encode(jsonRPCResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
-				Error:   &jsonRPCError{Code: -32700, Message: "parse error: " + err.Error()},
+				Error:   &jsonRPCError{Code: -32700, Message: "parse error: " + termtext.Sanitize(err.Error())},
 			})
 			continue
 		}
@@ -120,7 +121,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		if len(req.ID) == 0 {
 			return nil
 		}
-		return &jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &jsonRPCError{Code: code, Message: msg}}
+		return &jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &jsonRPCError{Code: code, Message: termtext.Sanitize(msg)}}
 	}
 
 	switch req.Method {
@@ -162,7 +163,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		out, isErr := s.callTool(ctx, callParams.Name, callParams.Arguments)
 		return okResp(map[string]any{
 			"content": []map[string]string{
-				{"type": "text", "text": out},
+				{"type": "text", "text": termtext.Sanitize(out)},
 			},
 			"isError": isErr,
 		})
@@ -212,7 +213,7 @@ func (s *Server) handleRequest(ctx context.Context, req jsonRPCRequest) *jsonRPC
 		b, _ := json.MarshalIndent(data, "", "  ")
 		return okResp(map[string]any{
 			"contents": []map[string]string{
-				{"uri": p.URI, "mimeType": "application/json", "text": string(b)},
+				{"uri": p.URI, "mimeType": "application/json", "text": termtext.Sanitize(string(b))},
 			},
 		})
 

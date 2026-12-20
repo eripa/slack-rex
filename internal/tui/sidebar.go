@@ -441,7 +441,7 @@ func (m *Model) renderSidebar(w, h int) string {
 	m.sidebarSectionHits = make(map[int]string)
 
 	// Row 0 (screen Y = 1): Workspace header + clickable settings gear.
-	wsTitle := ansi.Truncate(m.workspaceHeaderName(), max(4, innerW-3), "…")
+	wsTitle := ansi.Truncate(sanitizeTerminalText(m.workspaceHeaderName()), max(4, innerW-3), "…")
 	gear := "⚙"
 	wsPad := innerW - lipgloss.Width(wsTitle) - lipgloss.Width(gear)
 	if wsPad < 1 {
@@ -561,7 +561,7 @@ func (m *Model) renderSidebar(w, h int) string {
 				if row.sectionKey != "" {
 					m.sidebarSectionHits[screenY] = row.sectionKey
 				}
-				lines = append(lines, ansi.Truncate(m.styles.sectionTitle.Render(row.section), innerW, "…"))
+				lines = append(lines, ansi.Truncate(m.styles.sectionTitle.Render(sanitizeTerminalText(row.section)), innerW, "…"))
 				continue
 			}
 
@@ -618,6 +618,7 @@ func (m *Model) renderSidebar(w, h int) string {
 				}
 			}
 
+			displayLabel = sanitizeTerminalText(displayLabel)
 			prefixW := lipgloss.Width(prefixPlain)
 			badgeW := lipgloss.Width(badgeText)
 			avail := innerW - prefixW - badgeW
@@ -657,17 +658,17 @@ func (m *Model) renderSidebar(w, h int) string {
 }
 
 func (m *Model) sidebarThreadPresentation(th store.UnreadThread, isActive bool) (prefixPlain, prefixStyled, label string) {
-	chName := th.ChannelName
+	chName := sanitizeTerminalText(th.ChannelName)
 	if chName == "" {
 		if ch, ok := m.channelByID[th.ChannelID]; ok && ch.DisplayName != "" {
-			chName = ch.DisplayName
+			chName = sanitizeTerminalText(ch.DisplayName)
 		} else {
-			chName = "#" + th.ChannelID
+			chName = "#" + sanitizeTerminalText(th.ChannelID)
 		}
 	}
-	snippet := strings.TrimSpace(th.RootText)
+	snippet := strings.TrimSpace(sanitizeTerminalText(th.RootText))
 	if snippet == "" {
-		snippet = strings.TrimSpace(th.LatestText)
+		snippet = strings.TrimSpace(sanitizeTerminalText(th.LatestText))
 	}
 	if snippet != "" {
 		snippet = strings.Join(strings.Fields(snippet), " ")
@@ -701,14 +702,15 @@ func replaceQuickUserMentions(s string, users map[string]store.User) string {
 		if bar := strings.IndexByte(raw, '|'); bar >= 0 {
 			uid = raw[:bar]
 		}
-		rep := "@" + uid
+		displayUID := sanitizeTerminalText(uid)
+		rep := "@" + displayUID
 		if u, ok := users[uid]; ok {
 			if u.DisplayName != "" {
-				rep = "@" + u.DisplayName
+				rep = "@" + sanitizeTerminalText(u.DisplayName)
 			} else if u.RealName != "" {
-				rep = "@" + u.RealName
+				rep = "@" + sanitizeTerminalText(u.RealName)
 			} else if u.Name != "" {
-				rep = "@" + u.Name
+				rep = "@" + sanitizeTerminalText(u.Name)
 			}
 		}
 		s = s[:start] + rep + s[start+end+1:]

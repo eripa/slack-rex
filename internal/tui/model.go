@@ -573,7 +573,7 @@ func (m *Model) programResume() *tea.ProgramResume {
 
 func (m *Model) windowTitle() string {
 	if m.popoutMode && m.activeChan != nil {
-		title := m.activeChan.DisplayName
+		title := sanitizeTerminalText(m.activeChan.DisplayName)
 		if m.threadTS != "" {
 			title += " (thread)"
 		}
@@ -585,7 +585,7 @@ func (m *Model) windowTitle() string {
 		prefix = fmt.Sprintf("Slack (%d)", unreadN)
 	}
 	if m.activeChan != nil {
-		return prefix + " · " + m.activeChan.DisplayName
+		return prefix + " · " + sanitizeTerminalText(m.activeChan.DisplayName)
 	}
 	return prefix
 }
@@ -645,7 +645,7 @@ func (m *Model) loadPresenceCmd(team string) tea.Cmd {
 }
 
 func (m *Model) setStatus(text string) tea.Cmd {
-	m.statusLine = text
+	m.statusLine = sanitizeTerminalText(text)
 	m.statusSeq++
 	if text == "" {
 		return nil
@@ -657,7 +657,7 @@ func (m *Model) setStatus(text string) tea.Cmd {
 }
 
 func (m *Model) setError(text string) tea.Cmd {
-	m.errLine = text
+	m.errLine = sanitizeTerminalText(text)
 	m.errSeq++
 	if text == "" {
 		return nil
@@ -2034,7 +2034,7 @@ func (m *Model) confirmEmojiSelection() (tea.Model, tea.Cmd) {
 			ts := sel.TS
 			return m, func() tea.Msg {
 				err := m.client.Call(m.ctx, "react", rpc.ReactParams{TeamID: ch.TeamID, Channel: ch.ID, TS: ts, Emoji: emojiName}, nil)
-				return actionResultMsg{status: "Reacted " + LookupEmoji(emojiName), err: err, reload: true}
+				return actionResultMsg{status: "Reacted " + LookupEmoji(sanitizeTerminalText(emojiName)), err: err, reload: true}
 			}
 		}
 	}
@@ -3218,13 +3218,13 @@ func clampLines(s string, maxLines int) string {
 
 func (m *Model) footerText() string {
 	if m.errLine != "" {
-		return m.styles.errorText.Render("ERR: " + m.errLine)
+		return m.styles.errorText.Render("ERR: " + sanitizeTerminalText(m.errLine))
 	}
 	if m.typingNotice != "" && m.activeChan != nil && m.typingChanID == m.activeChan.ID {
-		return m.typingNotice
+		return sanitizeTerminalText(m.typingNotice)
 	}
 	if m.statusLine != "" {
-		return m.statusLine
+		return sanitizeTerminalText(m.statusLine)
 	}
 	k := m.styles.statusKey.Render
 	modeLabel := "all"
@@ -3567,7 +3567,7 @@ func (m *Model) renderTimelinePane(originX, w, h int) string {
 	innerW := w - 4
 	title := "Select a conversation (Ctrl+K)"
 	if m.activeChan != nil {
-		title = m.styles.header.Render(m.activeChan.DisplayName)
+		title = m.styles.header.Render(sanitizeTerminalText(m.activeChan.DisplayName))
 		if m.activeChan.IsMuted {
 			title += " " + m.styles.subtle.Render("🔇 muted")
 		}
@@ -3575,7 +3575,7 @@ func (m *Model) renderTimelinePane(originX, w, h int) string {
 			title += " " + m.styles.badgeUnread.Render(fmt.Sprintf("(%d unread)", m.activeChan.UnreadCount))
 		}
 		if m.activeChan.Topic != "" {
-			topic := ReplaceEmojis(strings.Join(strings.Fields(m.activeChan.Topic), " "))
+			topic := ReplaceEmojis(strings.Join(strings.Fields(sanitizeTerminalText(m.activeChan.Topic)), " "))
 			maxTopic := innerW - lipgloss.Width(title) - 4
 			if maxTopic > 12 {
 				topic = ansi.Truncate(topic, maxTopic, "…")
@@ -3731,6 +3731,7 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			if author == "" {
 				author = "Slack"
 			}
+			author = sanitizeTerminalText(author)
 
 			avURL := m.messageAvatarURL(msg)
 			grouped := author == prevAuthor && avURL == prevAvatar && !t.IsZero() && !prevTime.IsZero() && t.Sub(prevTime) < 5*time.Minute
@@ -3761,6 +3762,8 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 			}
 			var slots map[string]imgSlot
 			for _, f := range msg.Files {
+				fname := sanitizeTerminalText(f.Name)
+				ftype := sanitizeTerminalText(f.Filetype)
 				if IsImageAttachment(f) {
 					key := inlineImageKey(f)
 					if st := m.inlineImages[key]; st != nil && st.img != nil && st.rows > 0 {
@@ -3776,14 +3779,14 @@ func (m *Model) renderMessageList(msgs []store.Message, selIdx int, focused bool
 						for r := 0; r < st.rows; r++ {
 							msgBuf.WriteString(fmt.Sprintf("\n%s#%d", token, r))
 						}
-						msgBuf.WriteString("\n" + m.styles.subtle.Render(fmt.Sprintf("🖼️ %s  (v zoom · o open)", f.Name)))
+						msgBuf.WriteString("\n" + m.styles.subtle.Render(fmt.Sprintf("🖼️ %s  (v zoom · o open)", fname)))
 					} else if st != nil && st.loading {
-						msgBuf.WriteString("\n" + m.styles.attachment.Render(fmt.Sprintf("🖼️ %s (loading inline preview…)", f.Name)))
+						msgBuf.WriteString("\n" + m.styles.attachment.Render(fmt.Sprintf("🖼️ %s (loading inline preview…)", fname)))
 					} else {
-						msgBuf.WriteString("\n" + m.styles.attachment.Render(fmt.Sprintf("🖼️ %s (%s) — v preview · o open", f.Name, f.Filetype)))
+						msgBuf.WriteString("\n" + m.styles.attachment.Render(fmt.Sprintf("🖼️ %s (%s) — v preview · o open", fname, ftype)))
 					}
 				} else {
-					msgBuf.WriteString("\n" + m.styles.attachment.Render(fmt.Sprintf("📎 %s (%s) — o open", f.Name, f.Filetype)))
+					msgBuf.WriteString("\n" + m.styles.attachment.Render(fmt.Sprintf("📎 %s (%s) — o open", fname, ftype)))
 				}
 			}
 			if rx := FormatReactions(msg.Reactions); rx != "" {
@@ -4030,7 +4033,7 @@ func (m *Model) renderComposer(w int, isThread bool) string {
 
 	target := "conversation"
 	if m.activeChan != nil && m.activeChan.DisplayName != "" {
-		target = m.activeChan.DisplayName
+		target = sanitizeTerminalText(m.activeChan.DisplayName)
 	}
 	placeholder := "Message " + target
 	if isThread {
@@ -4149,7 +4152,7 @@ func (m *Model) composerEmojiHint() string {
 	}
 	parts := make([]string, 0, len(hits))
 	for _, e := range hits {
-		parts = append(parts, fmt.Sprintf("%s :%s:", e.Glyph, e.Name))
+		parts = append(parts, fmt.Sprintf("%s :%s:", e.Glyph, sanitizeTerminalText(e.Name)))
 	}
 	return "Emojis (Tab inserts · Alt+E picker): " + strings.Join(parts, "  ")
 }
@@ -4248,7 +4251,7 @@ func (m *Model) renderModal() string {
 			} else if c.UnreadCount > 0 && !c.IsMuted {
 				badge = fmt.Sprintf(" (%d)", c.UnreadCount)
 			}
-			row := fmt.Sprintf("%-26s%s  %s", c.DisplayName, badge, m.styles.subtle.Render(c.TeamName))
+			row := fmt.Sprintf("%-26s%s  %s", sanitizeTerminalText(c.DisplayName), badge, m.styles.subtle.Render(sanitizeTerminalText(c.TeamName)))
 			rowY := len(lines)
 			relHits = append(relHits, clickRect{x1: 0, y1: rowY, x2: 60, y2: rowY + 1, idx: i})
 			if i == m.switcherIdx {
@@ -4314,10 +4317,10 @@ func (m *Model) renderModal() string {
 						continue
 					}
 					e := filtered[idx]
-					name := ansi.Truncate(e.Name, cellW-5, "…")
+					name := ansi.Truncate(sanitizeTerminalText(e.Name), cellW-5, "…")
 					glyph := e.Glyph
 					if e.IsCustom {
-						if rendered := LookupEmoji(e.Name); !strings.HasPrefix(rendered, ":") {
+						if rendered := LookupEmoji(sanitizeTerminalText(e.Name)); !strings.HasPrefix(rendered, ":") {
 							glyph = rendered
 						}
 					}
@@ -4349,7 +4352,7 @@ func (m *Model) renderModal() string {
 		}
 		spacerLine := strings.Repeat(" ", pCols)
 		spacer := strings.Repeat(spacerLine+"\n", pRows-1) + spacerLine
-		content = m.styles.header.Render("Image Preview: "+m.previewName) + "\n\n" + spacer + "\n\n" + m.styles.subtle.Render("Press o to open full-res via `rex open`, or click/Esc to close")
+		content = m.styles.header.Render("Image Preview: "+sanitizeTerminalText(m.previewName)) + "\n\n" + spacer + "\n\n" + m.styles.subtle.Render("Press o to open full-res via `rex open`, or click/Esc to close")
 	}
 
 	box := m.styles.modal.Render(content)

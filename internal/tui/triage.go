@@ -716,6 +716,8 @@ func (m *Model) renderTriageQueuePane(originX, w, h int) string {
 }
 
 func (m *Model) renderTriageTierHeader(tier, label string) string {
+	tier = sanitizeTerminalText(tier)
+	label = sanitizeTerminalText(label)
 	switch tier {
 	case "P0":
 		return m.styles.badgeMention.Render("🔴 " + tier + " " + label)
@@ -742,9 +744,9 @@ func (m *Model) renderTriageRow(it store.TriageItem, selected bool, width int) (
 		badge = fmt.Sprintf(" (%d)", it.UnreadCount)
 	}
 	age := formatAgeShort(it.LatestTS)
-	reasons := strings.Join(it.Reasons, " · ")
+	reasons := sanitizeTerminalText(strings.Join(it.Reasons, " · "))
 
-	left := prefix + it.ChannelName + badge
+	left := prefix + sanitizeTerminalText(it.ChannelName) + badge
 	right := ""
 	if reasons != "" {
 		right = reasons
@@ -775,11 +777,12 @@ func (m *Model) renderTriageRow(it store.TriageItem, selected bool, width int) (
 		l1 = ansi.Truncate(l1, width, "…")
 	}
 
-	preview := it.Preview
+	preview := sanitizeTerminalText(it.Preview)
+	author := sanitizeTerminalText(it.Author)
 	if it.DraftText != "" {
-		preview = "🤖 Draft: " + singleLinePreviewStr(it.DraftText, width-12)
-	} else if it.Author != "" && it.Kind != "dm" && !strings.HasPrefix(preview, it.Author+":") {
-		preview = it.Author + ": " + preview
+		preview = "🤖 Draft: " + singleLinePreviewStr(sanitizeTerminalText(it.DraftText), width-12)
+	} else if author != "" && it.Kind != "dm" && !strings.HasPrefix(preview, author+":") {
+		preview = author + ": " + preview
 	}
 	l2 := "  " + ansi.Truncate(preview, maxInt(8, width-2), "…")
 	if selected {
@@ -809,8 +812,8 @@ func (m *Model) renderTriagePreviewPane(originX, w, h int) string {
 	}
 
 	tierBadge := m.renderTriageTierHeader(it.Tier, it.TierLabel)
-	reasons := m.styles.subtle.Render(strings.Join(it.Reasons, " · "))
-	title := ansi.Truncate(m.styles.header.Render(it.ChannelName)+"  "+tierBadge+"  "+reasons, innerW, "…")
+	reasons := m.styles.subtle.Render(sanitizeTerminalText(strings.Join(it.Reasons, " · ")))
+	title := ansi.Truncate(m.styles.header.Render(sanitizeTerminalText(it.ChannelName))+"  "+tierBadge+"  "+reasons, innerW, "…")
 	header := title + "\n" + m.styles.divider.Render(strings.Repeat("─", innerW))
 
 	compView := m.renderTriageComposer(innerW, *it)
@@ -871,7 +874,7 @@ func (m *Model) renderTriageComposer(width int, it store.TriageItem) string {
 	m.composer.SetWidth(boxW)
 	m.composer.SetHeight(2)
 	if m.triageReplyFocus {
-		m.composer.Placeholder = "Quick reply to " + it.ChannelName + "… (Enter sends & advances · Esc cancels)"
+		m.composer.Placeholder = "Quick reply to " + sanitizeTerminalText(it.ChannelName) + "… (Enter sends & advances · Esc cancels)"
 	} else {
 		m.composer.Placeholder = "Press r to quick-reply · e/Space done · 1👍 2👀 3✅ ack · A agent · E sweep bots"
 	}
@@ -885,10 +888,10 @@ func (m *Model) renderTriageComposer(width int, it store.TriageItem) string {
 
 func (m *Model) triageFooterText() string {
 	if m.errLine != "" {
-		return m.styles.errorText.Render("ERR: " + m.errLine)
+		return m.styles.errorText.Render("ERR: " + sanitizeTerminalText(m.errLine))
 	}
 	if m.statusLine != "" {
-		return m.statusLine
+		return sanitizeTerminalText(m.statusLine)
 	}
 	k := m.styles.statusKey.Render
 	return fmt.Sprintf("%s done · %s reply · %s👍 %s👀 %s✅ ack · %s agent · %s mute · %s sweep bots · %s open · %s zen · %s exit",

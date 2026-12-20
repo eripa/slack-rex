@@ -36,7 +36,7 @@ func RenderMrkdwn(text string, users map[string]store.User, channels map[string]
 // (bold, italic, inline code, fenced code blocks, blockquotes, Unicode emojis,
 // highlighted mentions/channels, and compact OSC 8 clickable links).
 func RenderMrkdwnStyled(text string, users map[string]store.User, channels map[string]store.Channel, enableOSC8 bool, styles *themeStyles) string {
-	s := rex.SanitizeTerminalText(text)
+	s := sanitizeTerminalText(text)
 	s = strings.ReplaceAll(s, "&amp;", "&")
 	s = strings.ReplaceAll(s, "&lt;", "<")
 	s = strings.ReplaceAll(s, "&gt;", ">")
@@ -175,7 +175,8 @@ func renderInlineLine(line string, users map[string]store.User, channels map[str
 		} else if u, ok := users[uid]; ok {
 			name = u.BestName()
 		}
-		tag := "@" + rex.SanitizeTerminalText(name)
+		name = sanitizeTerminalText(name)
+		tag := "@" + name
 		if styles != nil {
 			return styles.mentionText.Render(tag)
 		}
@@ -195,7 +196,8 @@ func renderInlineLine(line string, users map[string]store.User, channels map[str
 				name = strings.TrimPrefix(c.DisplayName, "#")
 			}
 		}
-		tag := "#" + rex.SanitizeTerminalText(name)
+		name = sanitizeTerminalText(name)
+		tag := "#" + name
 		if styles != nil {
 			return styles.channelText.Render(tag)
 		}
@@ -321,7 +323,7 @@ func FormatReactions(reactions []store.Reaction) string {
 	}
 	parts := make([]string, 0, len(reactions))
 	for _, r := range reactions {
-		parts = append(parts, fmt.Sprintf("%s %d", rex.SanitizeTerminalText(LookupEmoji(r.Name)), r.Count))
+		parts = append(parts, fmt.Sprintf("%s %d", LookupEmoji(sanitizeTerminalText(r.Name)), r.Count))
 	}
 	return strings.Join(parts, "   ")
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/kvkenyon/slack-rex/internal/service"
 	"github.com/kvkenyon/slack-rex/internal/slack"
 	"github.com/kvkenyon/slack-rex/internal/store"
+	"github.com/kvkenyon/slack-rex/internal/termtext"
 	"github.com/kvkenyon/slack-rex/internal/tui"
 	"github.com/kvkenyon/slack-rex/internal/updater"
 	"github.com/kvkenyon/slack-rex/internal/version"
@@ -155,7 +156,7 @@ Rex Integration:
 }
 
 func fatal(err error) {
-	fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	fmt.Fprintf(os.Stderr, "error: %v\n", termtext.Sanitize(err.Error()))
 	os.Exit(1)
 }
 
@@ -211,7 +212,9 @@ func runAuth(paths config.Paths, args []string) {
 				fatal(err)
 			}
 			count++
-			fmt.Printf("Authenticated workspace %s (%s) as @%s (%s)\n", creds.TeamName, creds.TeamID, creds.UserName, creds.UserID)
+			fmt.Printf("Authenticated workspace %s (%s) as @%s (%s)\n",
+				termtext.Sanitize(creds.TeamName), termtext.Sanitize(creds.TeamID),
+				termtext.Sanitize(creds.UserName), termtext.Sanitize(creds.UserID))
 		}
 		if count == 0 {
 			fatal(fmt.Errorf("found %d token(s) in Slack app, but none passed Slack auth.test (try opening Slack once or using `slack-rex auth --curl`)", len(imp.Tokens)))
@@ -229,7 +232,7 @@ func runAuth(paths config.Paths, args []string) {
 			return
 		}
 		for _, c := range creds {
-			fmt.Printf("%s\t%s\t@%s (%s)\n", c.TeamID, c.TeamName, c.UserName, c.UserID)
+			fmt.Printf("%s\t%s\t@%s (%s)\n", termtext.Sanitize(c.TeamID), termtext.Sanitize(c.TeamName), termtext.Sanitize(c.UserName), termtext.Sanitize(c.UserID))
 		}
 		return
 	}
@@ -238,7 +241,7 @@ func runAuth(paths config.Paths, args []string) {
 		if err := authStore.Delete(*removeTeam); err != nil {
 			fatal(err)
 		}
-		fmt.Printf("Removed credentials for workspace %s\n", *removeTeam)
+		fmt.Printf("Removed credentials for workspace %s\n", termtext.Sanitize(*removeTeam))
 		return
 	}
 
@@ -305,7 +308,9 @@ func runAuth(paths config.Paths, args []string) {
 	if err := authStore.Save(creds); err != nil {
 		fatal(err)
 	}
-	fmt.Printf("Authenticated workspace %s (%s) as @%s (%s)\n", creds.TeamName, creds.TeamID, creds.UserName, creds.UserID)
+	fmt.Printf("Authenticated workspace %s (%s) as @%s (%s)\n",
+		termtext.Sanitize(creds.TeamName), termtext.Sanitize(creds.TeamID),
+		termtext.Sanitize(creds.UserName), termtext.Sanitize(creds.UserID))
 }
 
 func runDaemon(paths config.Paths, args []string) {
@@ -445,9 +450,9 @@ func runDigest(paths config.Paths, args []string) {
 		return
 	}
 	for _, e := range entries {
-		fmt.Printf("## %s [%s, unread=%d, mentions=%d]\n", rex.SanitizeTerminalText(e.Inbox.ChannelName), e.Inbox.Priority, e.Inbox.UnreadCount, e.Inbox.MentionCount)
+		fmt.Printf("## %s [%s, unread=%d, mentions=%d]\n", termtext.Sanitize(e.Inbox.ChannelName), termtext.Sanitize(e.Inbox.Priority), e.Inbox.UnreadCount, e.Inbox.MentionCount)
 		for _, m := range e.Messages {
-			fmt.Printf("  [%s] %s: %s\n", m.TS, rex.SanitizeTerminalText(m.AuthorName), rex.SanitizeTerminalText(m.Text))
+			fmt.Printf("  [%s] %s: %s\n", termtext.Sanitize(m.TS), termtext.Sanitize(m.AuthorName), termtext.Sanitize(m.Text))
 		}
 		fmt.Println()
 	}
@@ -481,16 +486,16 @@ func runStatus(paths config.Paths, args []string) {
 		}
 	}
 	if status.LatestVersion != "" {
-		fmt.Printf("  ⬆ update available: %s (run `slack-rex update`)\n", status.LatestVersion)
+		fmt.Printf("  ⬆ update available: %s (run `slack-rex update`)\n", termtext.Sanitize(status.LatestVersion))
 	}
 	for _, w := range status.Workspaces {
 		state := "connected"
 		if w.AuthError != "" {
-			state = "AUTH ERROR: " + rex.SanitizeTerminalText(w.AuthError)
+			state = "AUTH ERROR: " + termtext.Sanitize(w.AuthError)
 		} else if !w.Connected {
 			state = "connecting"
 		}
-		fmt.Printf("  %s (%s): %s\n", rex.SanitizeTerminalText(w.TeamName), w.TeamID, state)
+		fmt.Printf("  %s (%s): %s\n", termtext.Sanitize(w.TeamName), termtext.Sanitize(w.TeamID), state)
 	}
 }
 
@@ -527,7 +532,7 @@ func runInbox(paths config.Paths, args []string) {
 		} else if it.UnreadCount > 0 {
 			badge = fmt.Sprintf("[%d]", it.UnreadCount)
 		}
-		fmt.Printf("%-8s %-24s %s: %s\n", badge, rex.SanitizeTerminalText(it.ChannelName), rex.SanitizeTerminalText(it.Author), rex.SanitizeTerminalText(it.Preview))
+		fmt.Printf("%-8s %-24s %s: %s\n", badge, termtext.Sanitize(it.ChannelName), termtext.Sanitize(it.Author), termtext.Sanitize(it.Preview))
 	}
 }
 
@@ -550,7 +555,7 @@ func runChannels(paths config.Paths, args []string) {
 		return
 	}
 	for _, c := range chans {
-		fmt.Printf("%s\t%-28s\t%-8s\tunread=%d mentions=%d\n", c.ID, rex.SanitizeTerminalText(c.DisplayName), c.Kind, c.UnreadCount, c.MentionCount)
+		fmt.Printf("%s\t%-28s\t%-8s\tunread=%d mentions=%d\n", termtext.Sanitize(c.ID), termtext.Sanitize(c.DisplayName), termtext.Sanitize(c.Kind), c.UnreadCount, c.MentionCount)
 	}
 }
 
@@ -593,9 +598,9 @@ func runRead(paths config.Paths, args []string) {
 		printJSON(res)
 		return
 	}
-	fmt.Printf("=== %s (%s) ===\n", rex.SanitizeTerminalText(res.Channel.DisplayName), res.Channel.ID)
+	fmt.Printf("=== %s (%s) ===\n", termtext.Sanitize(res.Channel.DisplayName), termtext.Sanitize(res.Channel.ID))
 	for _, m := range res.Messages {
-		fmt.Printf("[%s] %s: %s\n", m.TS, rex.SanitizeTerminalText(m.AuthorName), rex.SanitizeTerminalText(m.Text))
+		fmt.Printf("[%s] %s: %s\n", termtext.Sanitize(m.TS), termtext.Sanitize(m.AuthorName), termtext.Sanitize(m.Text))
 	}
 }
 
@@ -632,7 +637,7 @@ func runSend(paths config.Paths, args []string, isReply bool) {
 		printJSON(msg)
 		return
 	}
-	fmt.Printf("Sent to %s (ts=%s)\n", target, msg.TS)
+	fmt.Printf("Sent to %s (ts=%s)\n", termtext.Sanitize(target), termtext.Sanitize(msg.TS))
 }
 
 func runReact(paths config.Paths, args []string) {
@@ -734,7 +739,7 @@ func runSearch(paths config.Paths, args []string) {
 		return
 	}
 	for _, m := range msgs {
-		fmt.Printf("[%s %s] %s: %s\n", m.ChannelID, m.TS, rex.SanitizeTerminalText(m.AuthorName), rex.SanitizeTerminalText(m.Text))
+		fmt.Printf("[%s %s] %s: %s\n", termtext.Sanitize(m.ChannelID), termtext.Sanitize(m.TS), termtext.Sanitize(m.AuthorName), termtext.Sanitize(m.Text))
 	}
 }
 
@@ -759,7 +764,7 @@ func runUpload(paths config.Paths, args []string) {
 	}, &res); err != nil {
 		fatal(err)
 	}
-	fmt.Printf("Uploaded file %s\n", res["file_id"])
+	fmt.Printf("Uploaded file %s\n", termtext.Sanitize(res["file_id"]))
 }
 
 func runDraft(paths config.Paths, args []string) {
@@ -803,7 +808,7 @@ func runDraft(paths config.Paths, args []string) {
 		printJSON(d)
 		return
 	}
-	fmt.Printf("Staged %s draft for %s\n", d.Source, d.ChannelID)
+	fmt.Printf("Staged %s draft for %s\n", termtext.Sanitize(d.Source), termtext.Sanitize(d.ChannelID))
 }
 
 func runDrafts(paths config.Paths, args []string) {
@@ -829,7 +834,7 @@ func runDrafts(paths config.Paths, args []string) {
 		return
 	}
 	for _, d := range drafts {
-		fmt.Printf("[%s] %s (thread=%s): %s\n", rex.SanitizeTerminalText(d.Source), d.ChannelID, d.ThreadTS, rex.SanitizeTerminalText(d.Text))
+		fmt.Printf("[%s] %s (thread=%s): %s\n", termtext.Sanitize(d.Source), termtext.Sanitize(d.ChannelID), termtext.Sanitize(d.ThreadTS), termtext.Sanitize(d.Text))
 	}
 }
 
@@ -1293,7 +1298,7 @@ func runMCP(paths config.Paths, args []string) {
 	cl := rpc.NewClient(sockPath)
 	srv := mcp.NewServer(cl, mcp.Options{AllowSend: *allowSend})
 	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
-		fmt.Fprintf(os.Stderr, "slack-rex mcp: %v\n", err)
+		fmt.Fprintf(os.Stderr, "slack-rex mcp: %v\n", termtext.Sanitize(err.Error()))
 		os.Exit(1)
 	}
 }
@@ -1532,7 +1537,7 @@ func runTriage(paths config.Paths, args []string) {
 		return
 	}
 	for _, it := range items {
-		reasons := strings.Join(it.Reasons, ", ")
-		fmt.Printf("[%s %-12s %3d] %-24s (%s)  %s\n", it.Tier, it.TierLabel, it.Score, rex.SanitizeTerminalText(it.ChannelName), rex.SanitizeTerminalText(reasons), rex.SanitizeTerminalText(it.Preview))
+		reasons := termtext.Sanitize(strings.Join(it.Reasons, ", "))
+		fmt.Printf("[%s %-12s %3d] %-24s (%s)  %s\n", termtext.Sanitize(it.Tier), termtext.Sanitize(it.TierLabel), it.Score, termtext.Sanitize(it.ChannelName), reasons, termtext.Sanitize(it.Preview))
 	}
 }

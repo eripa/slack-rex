@@ -151,20 +151,20 @@ func extractMessageCopyText(msg store.Message, users map[string]store.User, chan
 		names := make([]string, 0, len(msg.Files))
 		for _, f := range msg.Files {
 			if f.Permalink != "" {
-				names = append(names, f.Permalink)
+				names = append(names, sanitizeTerminalText(f.Permalink))
 			} else if f.Name != "" {
-				names = append(names, f.Name)
+				names = append(names, sanitizeTerminalText(f.Name))
 			}
 		}
 		return strings.Join(names, "\n")
 	}
-	return strings.TrimSpace(msg.Text)
+	return strings.TrimSpace(sanitizeTerminalText(msg.Text))
 }
 
 // extractMessageAltCopyText produces the secondary yank target for `Y` (link, file permalink, or full quote).
 func extractMessageAltCopyText(msg store.Message, users map[string]store.User, channels map[string]store.Channel, styles *themeStyles) (text, label string) {
 	if links := ExtractLinks(msg.Text); len(links) > 0 {
-		return links[0], "link"
+		return sanitizeTerminalText(links[0]), "link"
 	}
 	for _, field := range strings.Fields(msg.Text) {
 		trimmed := strings.Trim(field, "<>.,;:!?()[]\"'")
@@ -172,12 +172,12 @@ func extractMessageAltCopyText(msg store.Message, users map[string]store.User, c
 			if pipe := strings.IndexByte(trimmed, '|'); pipe > 0 {
 				trimmed = trimmed[:pipe]
 			}
-			return trimmed, "link"
+			return sanitizeTerminalText(trimmed), "link"
 		}
 	}
 	for _, f := range msg.Files {
 		if f.Permalink != "" {
-			return f.Permalink, "file link"
+			return sanitizeTerminalText(f.Permalink), "file link"
 		}
 	}
 	body := extractMessageCopyText(msg, users, channels, styles)
@@ -194,5 +194,6 @@ func extractMessageAltCopyText(msg store.Message, users map[string]store.User, c
 	if author == "" {
 		return body, "message"
 	}
+	author = sanitizeTerminalText(author)
 	return fmt.Sprintf("%s (%s): %s", author, FormatSlackTS(msg.TS), body), "quote"
 }

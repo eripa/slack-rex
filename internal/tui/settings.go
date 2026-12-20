@@ -465,8 +465,9 @@ func (m *Model) renderSettingsModal() (string, []clickRect) {
 	var relHits []clickRect
 	verLabel := version.Version
 	if m.daemonVersion != "" && m.daemonVersion != version.Version {
-		verLabel += " (daemon " + m.daemonVersion + ")"
+		verLabel += " (daemon " + sanitizeTerminalText(m.daemonVersion) + ")"
 	}
+	verLabel = sanitizeTerminalText(verLabel)
 	rows = append(rows,
 		m.styles.header.Render("Settings")+"  "+m.styles.subtle.Render(verLabel),
 		m.styles.subtle.Render("j/k navigate · Enter/Space toggle · Esc close"),
@@ -474,7 +475,7 @@ func (m *Model) renderSettingsModal() (string, []clickRect) {
 	)
 	for i, it := range items {
 		lineY := len(rows)
-		val := it.value
+		val := sanitizeTerminalText(it.value)
 		if len(val) > 30 {
 			val = "…" + val[len(val)-29:]
 		}
@@ -487,7 +488,7 @@ func (m *Model) renderSettingsModal() (string, []clickRect) {
 		relHits = append(relHits, clickRect{x1: 0, y1: lineY, x2: 64, y2: lineY + 1, idx: i})
 	}
 	if m.settingsIdx >= 0 && m.settingsIdx < len(items) {
-		rows = append(rows, "", m.styles.subtle.Render(items[m.settingsIdx].hint))
+		rows = append(rows, "", m.styles.subtle.Render(sanitizeTerminalText(items[m.settingsIdx].hint)))
 	}
 	return strings.Join(rows, "\n"), relHits
 }
@@ -532,7 +533,7 @@ func (m *Model) renderMutedChannelsModal() (string, []clickRect) {
 		for i := start; i < end; i++ {
 			ch := muted[i]
 			lineY := len(rows)
-			label := ch.DisplayName
+			label := sanitizeTerminalText(ch.DisplayName)
 			if ch.Kind == "private" && strings.HasPrefix(label, "#") {
 				label = "🔒 " + strings.TrimPrefix(label, "#")
 			}

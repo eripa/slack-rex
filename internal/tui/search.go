@@ -211,13 +211,13 @@ func (m *Model) handleSearchClick(idx int) (tea.Model, tea.Cmd) {
 
 func (m *Model) resolveSearchChannelName(hit store.Message) string {
 	if hit.ChannelName != "" {
-		return hit.ChannelName
+		return sanitizeTerminalText(hit.ChannelName)
 	}
 	if ch, ok := m.channelByID[hit.ChannelID]; ok && ch.DisplayName != "" {
-		return ch.DisplayName
+		return sanitizeTerminalText(ch.DisplayName)
 	}
 	if hit.ChannelID != "" {
-		return "#" + hit.ChannelID
+		return "#" + sanitizeTerminalText(hit.ChannelID)
 	}
 	return "#unknown"
 }
@@ -268,10 +268,11 @@ func firstNonEmpty(vals ...string) string {
 
 // RenderMrkdwnPlain converts Slack mrkdwn links/mentions/emojis into clean plain text for search cards.
 func RenderMrkdwnPlain(text string, users map[string]store.User, channels map[string]store.Channel) string {
-	if text == "" {
+	s := sanitizeTerminalText(text)
+	if s == "" {
 		return ""
 	}
-	s := replaceQuickUserMentions(text, users)
+	s = replaceQuickUserMentions(s, users)
 	// Replace <#C123|name> and <url|label> cleanly.
 	for {
 		start := strings.IndexByte(s, '<')
@@ -289,7 +290,7 @@ func RenderMrkdwnPlain(text string, users map[string]store.User, channels map[st
 			if len(parts) == 2 && parts[1] != "" {
 				rep = "#" + parts[1]
 			} else if ch, ok := channels[parts[0]]; ok && ch.DisplayName != "" {
-				rep = ch.DisplayName
+				rep = sanitizeTerminalText(ch.DisplayName)
 			} else {
 				rep = "#" + parts[0]
 			}
@@ -399,7 +400,7 @@ func (m *Model) renderSearchModal() (string, []clickRect) {
 		statusRight = m.styles.subtle.Render("0 hits")
 	}
 	if m.searchSemanticProvider != "" {
-		semTag := fmt.Sprintf("✦ %s (%d/%d)", m.searchSemanticProvider, m.searchIndexedCount, m.searchTotalCount)
+		semTag := fmt.Sprintf("✦ %s (%d/%d)", sanitizeTerminalText(m.searchSemanticProvider), m.searchIndexedCount, m.searchTotalCount)
 		if statusRight != "" {
 			statusRight += m.styles.subtle.Render(" · " + semTag)
 		} else {
@@ -484,7 +485,7 @@ func (m *Model) renderSearchModal() (string, []clickRect) {
 				"",
 				m.styles.itemMention.Render("  Semantic search not configured"),
 				"",
-				m.styles.subtle.Render("  "+ansi.Truncate(m.searchSemanticNote, leftW-4, "…")),
+				m.styles.subtle.Render("  "+ansi.Truncate(sanitizeTerminalText(m.searchSemanticNote), leftW-4, "…")),
 			)
 		} else {
 			leftLines = append(leftLines,
@@ -510,6 +511,7 @@ func (m *Model) renderSearchModal() (string, []clickRect) {
 			if author == "" {
 				author = hit.UserID
 			}
+			author = sanitizeTerminalText(author)
 			badges := ""
 			if hit.ThreadTS != "" && hit.ThreadTS != hit.TS {
 				badges += " 🧵"
@@ -613,7 +615,7 @@ func (m *Model) renderSearchPreview(w, h int) []string {
 		if m.searchSemanticProvider != "" {
 			out = append(out,
 				m.styles.itemActive.Render("✦ Semantic Search Active"),
-				m.styles.subtle.Render("  Provider: "+m.searchSemanticProvider),
+				m.styles.subtle.Render("  Provider: "+sanitizeTerminalText(m.searchSemanticProvider)),
 				m.styles.subtle.Render(fmt.Sprintf("  Indexed:  %d / %d cached messages", m.searchIndexedCount, m.searchTotalCount)),
 				"",
 				m.styles.subtle.Render("  Hybrid mode blends exact FTS5 + semantic"),
@@ -647,6 +649,7 @@ func (m *Model) renderSearchPreview(w, h int) []string {
 	if author == "" {
 		author = hit.UserID
 	}
+	author = sanitizeTerminalText(author)
 	t := ParseSlackTS(hit.TS)
 	tsLabel := FormatSlackTS(hit.TS)
 	if !t.IsZero() {
@@ -692,7 +695,7 @@ func (m *Model) renderSearchPreview(w, h int) []string {
 		out = append(out, strings.Split(rendered, "\n")...)
 	}
 	for _, f := range hit.Files {
-		out = append(out, m.styles.attachment.Render("📎 "+f.Name))
+		out = append(out, m.styles.attachment.Render("📎 "+sanitizeTerminalText(f.Name)))
 	}
 	if rx := FormatReactions(hit.Reactions); rx != "" {
 		out = append(out, "", m.styles.reactionPill.Render(rx))
